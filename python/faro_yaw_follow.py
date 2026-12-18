@@ -1,24 +1,30 @@
-"""結合 Tracker 位置與 Xsens 姿態，控制單顆馬達持續朝向固定原點。
+"""結合 FARO Tracker 位置與 Xsens 姿態，控制單顆馬達持續朝向固定原點。
 
-資料流程：遠端 Xsens reader -> SSH/TCP -> 本程式 <- TCP 5010 <- Tracker 模擬器。
-本程式再透過 USB Serial 傳送 p / n / s 指令給 mf5015v2_sample 韌體，
+資料流程：本機 tracker_simulator.py 接收遠端資料後，以 TCP 將 FARO 送到 5010、IMU 送到 5012。
+本程式再透過 Wi-Fi TCP 傳送 p / t / s 指令給 faro_yaw_follow 韌體，
 由 ESP32 使用 CAN 控制 MF5015V2；連線位置及運動參數集中在下方常數。
 
-Xsens 固定在馬達底座。啟動時假設馬達已朝向 Tracker，讀取編碼器建立基準；
+Xsens 固定在馬達底座。--arm 啟動先確認停穩，有穩定 SDK 量測就建立基準；
+沒有量測時才單向小步搜尋，360 度預算內保留 5 度停止餘量。
+候選量測出現後先停止，再以三個不同量測 ID 與穩定編碼器確認後開始跟隨。
+這是有效量測的取得基準，不代表已測得 SMR 正面或完成光學置中。
 之後累積「Tracker 方位角變化 - 底座 yaw 變化」作為馬達追蹤目標。
-每 0.2 秒回讀位置並計算剩餘角度，以 n 傳送有速度限制的相對角度增量；
-CAN 傳送確認不代表轉動已完成，位置修正以實際編碼器回讀為準。
+跟隨階段以背景執行緒收發，主迴圈不等待位置回覆、CAN ACK 或上一筆到位。
+以 t 傳送有速度限制的絕對目標；未送出的舊目標由最新目標覆蓋。
+偶發單筆 RESULT FAILED（無 ACK 等）只回報不重送，由下一筆新目標取代；連續 5 筆 FAILED、任何 REJECTED，
+或 ESP 2 秒無回應，即送 s 停止並結束跟隨，不重送運動。
+RESULT/LAT 與位置回讀獨立顯示；命令送出不代表 CAN 成功或轉動已完成。
 啟動讀取收到完整失敗回覆時會重試；交易未結束而逾時仍會退出。
-模擬器斷線時保留程式等待重新連線。
+跟隨階段的模擬器斷線會等待重新連線；啟動候選量測確認時失效則停止搜尋流程。
 TCP 5011 回傳 IMU yaw 與馬達世界方向，供模擬器繪圖；--arm 使用編碼器，
 未加 --arm 的 dry-run 使用估算位置，並以 estimate 標記，不能視為實測。
 
 Tracker 輸入是本專案定義的逐行 JSON（NDJSON），不是 FARO SDK 原始封包；
 欄位為 distance_mm、azimuth_deg、zenith_deg、timestamp_ns、valid。
+啟動量測取得流程另需由 tracker_simulator.py 保留的 SDK measurement_id。
 實際 Tracker 需由轉接程式提供相同欄位，並確認座標軸、方向與單位一致。
 
 從專案根目錄啟動：python python/faro_yaw_follow.py --arm
-SSH 密碼由互動輸入或 IMU_SSH_PASSWORD 環境變數提供，不寫入程式碼。
 """
 
 from __future__ import annotations
@@ -36,53 +42,153 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from collections import deque
+from collections.abc import Callable
 
 try:
-    import serial
+    from .faro_startup_search import StartupSearch
+    from .streaming_motor import StreamingMotorClient
 except ImportError:
-    print("pyserial is required: python -m pip install pyserial")
-    raise SystemExit(1)
+    from faro_startup_search import StartupSearch
+    from streaming_motor import StreamingMotorClient
+
+try:
+    import serial  # Kept for the separate pitch controller's existing COM path.
+except ImportError:
+    serial = None
 
 try:
     import paramiko
 except ImportError:
-    print("paramiko is required: python -m pip install paramiko")
-    raise SystemExit(1)
+    paramiko = None  # The active Wi-Fi pipeline does not use SSH.
 
 
-# Remote Xsens reader and local FARO adapter settings.
+# 本機 tracker_simulator.py 連線的資料入口。
 FARO_MODE = "azimuth"
+IMU_BIND_HOST = "0.0.0.0"
+IMU_BIND_PORT = 5012
 SENSOR_IP = "10.127.162.57"
 SENSOR_PORT = 5008
-EXISTING_READER_PORT = 5006
 REMOTE_USER = "pmc64"
 REMOTE_ROOT = r"C:\Users\PMC64\Desktop\xsens_mti630r"
 REMOTE_PYTHON = r"C:\Users\PMC64\AppData\Local\Programs\Python\Python39\python.exe"
-ESP32_PORT = "COM7"
+ESP32_HOST = os.environ.get("SMR_ESP32_HOST", "10.127.162.235")
+ESP32_TCP_PORT = 5007
+ESP32_PORT = "COM7"  # Legacy setting imported by faro_pitch_follow.py.
 SERIAL_BAUD = 115200
-FARO_BIND_HOST = "127.0.0.1"
+FARO_BIND_HOST = "0.0.0.0"
 FARO_BIND_PORT = 5010
 YAW_TELEMETRY_HOST = "127.0.0.1"
 YAW_TELEMETRY_PORT = 5011
 
 # Motor command settings; keep runtime-specific values here, not in CLI args.
 SPEED_DPS = 180
-COMMAND_PERIOD_S = 0.2
 MAX_MISSES = 5
-MAX_STEP_DEG = 30.0
+IMU_YAW_NOISE_DEG = 0.1
 ANGLE_DEADBAND_DEG = 0.5
-POSITION_CORRECTION_PERIOD_S = 0.2
+POSITION_CORRECTION_PERIOD_S = 0.01
 STARTUP_POSITION_RETRY_S = 1.0
 MOTOR_STALL_TIMEOUT_S = 1.0
 ENCODER_PROGRESS_THRESHOLD_DEG = 0.1
 MAX_POSITION_TRACKING_ERROR_DEG = 45.0
 MAX_WRONG_WAY_SAMPLES = 3
+REVERSAL_GRACE_S = 0.15
+REVERSAL_GRACE_DISTANCE_DEG = 2.0
+# 前饋預測（只在 Python 幾何層）：送出 目標 + 限幅(目標角速度 × 提前時間)。
+# 每一路的角速度只用該路自己的 source_time_ns，不混用兩路時鐘。注意：tracker_simulator
+# 與 harness 會把它設成本機收到時間（time.time_ns，Windows 解析度約 15.6 ms），所以網路
+# 抖動會進入角速度。0.0 = 關閉（與 12/18 前行為相同）。
+# 12/18 正式方案（搭配韌體 fw_opt2b，ESP 每 10 ms 內插）：0.07 s，四輪實機 RMS 0.56～0.87°。
+FEEDFORWARD_LEAD_S = 0.07
+FEEDFORWARD_MAX_LEAD_DEG = 4.0      # < 5° 預算：預測錯誤本身不會超出
+# 需 >= FEEDFORWARD_LEAD_S：視窗填滿時，步階的過衝小於步階本身；
+# 啟動或空檔後視窗未滿（MIN_SPAN～WINDOW）時，過衝只受 FEEDFORWARD_MAX_LEAD_DEG 限制。
+FEEDFORWARD_RATE_WINDOW_S = 0.10
+FEEDFORWARD_MIN_SPAN_S = 0.04
+# 方案 1（12/18）：每筆 A4 的速度上限跟著目標角速度走，讓馬達連續移動，減少每 50 ms 的衝停。
+# False = 每筆固定用 SPEED_DPS（原本行為）。上限仍是 SPEED_DPS。
+SPEED_MATCH_ENABLED = False
+SPEED_MATCH_GAIN = 1.5
+SPEED_MATCH_MARGIN_DPS = 20.0
+SPEED_MATCH_MIN_DPS = 20
+FEEDFORWARD_MAX_GAP_S = 0.15        # < MAX_SAMPLE_AGE_MS；更長的空檔重新開始視窗
+
+# Startup acquisition uses valid SDK measurements, not optical centering.
+STARTUP_SEARCH_ENABLED = True
+STARTUP_SEARCH_SPEED_DPS = 30
+STARTUP_SEARCH_STEP_DEG = 5.0
+STARTUP_SEARCH_SWEEP_DEG = 360.0
+STARTUP_SEARCH_STOP_MARGIN_DEG = 5.0
+STARTUP_SEARCH_FEEDBACK_S = 0.1
 
 # Sample timing limits; armed operation cannot exceed these bounds.
 MAX_SAMPLE_AGE_MS = 250.0
 MAX_ARRIVAL_SKEW_MS = 20.0
 ARMED_MAX_SAMPLE_AGE_MS = 250.0
 ARMED_MAX_ARRIVAL_SKEW_MS = 20.0
+
+
+class WifiMotorPort:
+    """Line-oriented Wi-Fi transport with the same write/readline contract as Serial."""
+
+    def __init__(self, host: str, port: int) -> None:
+        if not host:
+            raise ValueError("Set SMR_ESP32_HOST to the IP printed by the ESP32")
+        self._socket = socket.create_connection((host, port), timeout=3.0)
+        try:
+            self._socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self._socket.settimeout(0.02)
+        except BaseException:
+            self._socket.close()
+            raise
+        self._buffer = bytearray()
+        self.is_open = True
+
+    def detach_socket(self) -> tuple[socket.socket, bytes]:
+        if not self.is_open:
+            raise RuntimeError("Motor socket has already been transferred or closed")
+        self.is_open = False
+        buffered = bytes(self._buffer)
+        self._buffer.clear()
+        return self._socket, buffered
+
+    def readline(self) -> bytes:
+        newline = self._buffer.find(b"\n")
+        if newline >= 0:
+            line = bytes(self._buffer[:newline + 1])
+            del self._buffer[:newline + 1]
+            return line
+        try:
+            chunk = self._socket.recv(4096)
+        except socket.timeout:
+            return b""
+        if not chunk:
+            raise ConnectionError("ESP32 Wi-Fi connection closed")
+        self._buffer.extend(chunk)
+        if b"\n" not in self._buffer and len(self._buffer) > 4096:
+            raise ValueError("ESP32 sent an oversized response line")
+        newline = self._buffer.find(b"\n")
+        if newline < 0:
+            return b""
+        line = bytes(self._buffer[:newline + 1])
+        del self._buffer[:newline + 1]
+        return line
+
+    def write(self, data: bytes) -> int:
+        self._socket.settimeout(1.0)
+        try:
+            self._socket.sendall(data)
+        finally:
+            self._socket.settimeout(0.02)
+        return len(data)
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        if self.is_open:
+            self.is_open = False
+            self._socket.close()
 
 
 class YawTelemetryPublisher:
@@ -151,8 +257,14 @@ def wrap_degrees(angle: float) -> float:
     return (angle + 180.0) % 360.0 - 180.0
 
 
-def motor_alignment_delta(target_deg: float, current_deg: float) -> float:
-    return wrap_degrees(target_deg - current_deg)
+def filter_yaw_step(
+    previous_raw_yaw: float, accepted_yaw: float, current_raw_yaw: float
+) -> tuple[float, float]:
+    """Discard each sub-threshold IMU step without carrying it forward."""
+    step = wrap_degrees(current_raw_yaw - previous_raw_yaw)
+    if abs(step) + 1e-9 >= IMU_YAW_NOISE_DEG:
+        accepted_yaw = wrap_degrees(accepted_yaw + step)
+    return current_raw_yaw, accepted_yaw
 
 
 def accumulate_heading_target(
@@ -163,6 +275,67 @@ def accumulate_heading_target(
     """Unwrap heading changes into a continuous multi-turn motor target."""
     delta = wrap_degrees(current_heading_deg - previous_heading_deg)
     return target_position_deg + delta, current_heading_deg
+
+
+class SourceRateEstimator:
+    """單一感測器串流的角速度（deg/s），只用該串流自己的 source_time_ns。
+
+    相同時間戳的樣本忽略；時間倒退或空檔超過 max_gap_s 就清空視窗，
+    所以角速度不會跨過斷線、重連或啟動。
+    """
+
+    def __init__(self, window_s: float, min_span_s: float, max_gap_s: float) -> None:
+        self.window_ns = int(window_s * 1e9)
+        self.min_span_ns = int(min_span_s * 1e9)
+        self.max_gap_ns = int(max_gap_s * 1e9)
+        self._samples: deque[tuple[int, float]] = deque()
+        self._last_raw_deg: float | None = None
+
+    def reset(self) -> None:
+        self._samples.clear()
+        self._last_raw_deg = None
+
+    def update(self, source_ns: int, angle_deg: float) -> None:
+        if self._samples:
+            last_ns = self._samples[-1][0]
+            if source_ns == last_ns:
+                return
+            if source_ns < last_ns or source_ns - last_ns > self.max_gap_ns:
+                self.reset()
+        if self._last_raw_deg is None:
+            unwrapped = angle_deg
+        else:
+            unwrapped = self._samples[-1][1] + wrap_degrees(angle_deg - self._last_raw_deg)
+        self._last_raw_deg = angle_deg
+        self._samples.append((source_ns, unwrapped))
+        # 保留一筆在視窗邊界上或之外，10 Hz 的串流也能涵蓋整個視窗。
+        while len(self._samples) > 2 and source_ns - self._samples[1][0] >= self.window_ns:
+            self._samples.popleft()
+
+    def rate_dps(self) -> float:
+        if len(self._samples) < 2:
+            return 0.0
+        (first_ns, first_deg), (last_ns, last_deg) = self._samples[0], self._samples[-1]
+        span_ns = last_ns - first_ns
+        if span_ns < self.min_span_ns:
+            return 0.0
+        return (last_deg - first_deg) * 1e9 / span_ns
+
+
+def matched_speed_dps(target_rate_dps: float, max_speed_dps: int) -> int:
+    """方案 1：A4 速度上限 = 增益 × |目標角速度| + 餘量，限制在 [最小值, max_speed_dps]。"""
+    if not SPEED_MATCH_ENABLED:
+        return max_speed_dps
+    rate = abs(target_rate_dps) if math.isfinite(target_rate_dps) else 0.0
+    speed = int(math.ceil(SPEED_MATCH_GAIN * rate + SPEED_MATCH_MARGIN_DPS))
+    return max(min(SPEED_MATCH_MIN_DPS, max_speed_dps), min(max_speed_dps, speed))
+
+
+def feedforward_lead_deg(target_rate_dps: float, lead_s: float, max_lead_deg: float) -> float:
+    """加到絕對目標上的提前角度（有限幅）；關閉或角速度無效時為 0。"""
+    if lead_s <= 0.0 or not math.isfinite(target_rate_dps):
+        return 0.0
+    return max(-max_lead_deg, min(max_lead_deg, target_rate_dps * lead_s))
 
 
 def bounded_position_correction(
@@ -222,6 +395,11 @@ def received_samples_are_pairable(
     )
 
 
+def faro_source_is_fresh(source_time_ns: int, now_ns: int, max_age_ms: float) -> bool:
+    age_ms = (now_ns - source_time_ns) / 1_000_000.0
+    return -20.0 <= age_ms <= max_age_ms
+
+
 def desired_motor_angle_from_azimuth(
     faro_azimuth_deg: float,
     xsens_yaw_deg: float,
@@ -243,9 +421,12 @@ def parse_imu_line(line: bytes) -> dict[str, float] | None:
             return None
         yaw = float(packet["yaw"])
         source_time_ns = int(packet["host_read_ns"])
+        transmit_time_ns = int(packet.get("imu_tx_ns", source_time_ns))
         quaternion = tuple(float(packet[key]) for key in ("q_w", "q_x", "q_y", "q_z"))
         norm = math.sqrt(sum(value * value for value in quaternion))
-        if source_time_ns <= 0 or not math.isfinite(yaw) or not 0.9 <= norm <= 1.1:
+        if (source_time_ns <= 0 or transmit_time_ns < source_time_ns
+                or transmit_time_ns - source_time_ns > MAX_SAMPLE_AGE_MS * 1_000_000
+                or not math.isfinite(yaw) or not 0.9 <= norm <= 1.1):
             return None
         return {"yaw_deg": yaw, "source_time_ns": source_time_ns}
     except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError, OverflowError):
@@ -258,6 +439,8 @@ def parse_faro_line(line: bytes, mode: str = FARO_MODE) -> dict[str, float | int
         if mode != "azimuth":
             return None
         packet = json.loads(line.decode("utf-8"))
+        if not isinstance(packet, dict):
+            return None
         if packet.get("valid", True) is not True:
             return None
         source_time_ns = int(packet["timestamp_ns"])
@@ -271,12 +454,16 @@ def parse_faro_line(line: bytes, mode: str = FARO_MODE) -> dict[str, float | int
                 or distance_mm <= 0
                 or not 0.0 <= zenith_deg <= 180.0):
             return None
-        return {
+        result = {
             "azimuth_deg": azimuth_deg,
             "distance_mm": distance_mm,
             "zenith_deg": zenith_deg,
             "source_time_ns": source_time_ns,
         }
+        source_id = packet.get("measurement_id")
+        if type(source_id) is int and source_id > 0:
+            result["measurement_id"] = source_id
+        return result
     except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError, OverflowError):
         return None
 
@@ -286,6 +473,7 @@ def drain_latest_sample(
     buffer: bytearray,
     stream: str,
     faro_mode: str,
+    on_imu_sample: Callable[[dict], None] | None = None,
 ) -> tuple[dict[str, float | int | None] | None, float | None]:
     """Drain queued TCP data and retain only the newest valid complete sample."""
     latest = None
@@ -308,9 +496,10 @@ def drain_latest_sample(
                 sample = parse_imu_line(raw)
             else:
                 sample = parse_faro_line(raw, faro_mode)
-            if sample is not None:
-                latest = sample
-                received_at = chunk_received_at
+            if stream == "imu" and on_imu_sample is not None:
+                on_imu_sample(sample)
+            latest = sample
+            received_at = chunk_received_at
     return latest, received_at
 
 
@@ -410,7 +599,7 @@ $python = '{remote_python}'
 $reader = Join-Path $root '{reader_name}'
 $stdout = Join-Path $root '{log_prefix}.log'
 $stderr = Join-Path $root '{log_prefix}_error.log'
-$commandLine = 'cmd.exe /c ""' + $python + '" -u "' + $reader + '" --rate 400 --tcp-host 127.0.0.1 --tcp-port {args.sensor_port} --tcp-client-timeout 30 --print-rate 1 --stream-rate 400 --exit-on-disconnect > "' + $stdout + '" 2> "' + $stderr + '""'
+$commandLine = 'cmd.exe /c ""' + $python + '" -u "' + $reader + '" --rate 100 --tcp-host 127.0.0.1 --tcp-port {args.sensor_port} --tcp-client-timeout 30 --print-rate 1 --stream-rate 100 --exit-on-disconnect > "' + $stdout + '" 2> "' + $stderr + '""'
 $result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine=$commandLine; CurrentDirectory=$root}}
 Write-Output ('CREATE_RETURN=' + $result.ReturnValue)
 Write-Output ('LAUNCH_PID=' + $result.ProcessId)
@@ -617,22 +806,42 @@ def open_remote_sensor_connection(args: argparse.Namespace) -> RemoteSensorSessi
         raise
 
 
-def open_faro_listener(host: str) -> socket.socket:
+def open_tcp_listener(host: str, port: int) -> socket.socket:
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    listener.bind((host, FARO_BIND_PORT))
+    listener.bind((host, port))
     listener.listen(1)
     listener.setblocking(False)
     return listener
 
 
+def open_faro_listener(host: str) -> socket.socket:
+    """建立 FARO JSON 入口（保留既有呼叫介面）。"""
+    return open_tcp_listener(host, FARO_BIND_PORT)
+
+
 def create_follow_selector(
     faro_listener: socket.socket, sensor: socket.socket
 ) -> selectors.BaseSelector:
+    """Legacy selector for existing connected IMU socket clients (v2 compatibility)."""
     selector = selectors.DefaultSelector()
     try:
         selector.register(faro_listener, selectors.EVENT_READ, "faro_listener")
         selector.register(sensor, selectors.EVENT_READ, "imu")
+    except BaseException:
+        selector.close()
+        raise
+    return selector
+
+
+def create_wifi_follow_selector(
+    faro_listener: socket.socket, imu_listener: socket.socket
+) -> selectors.BaseSelector:
+    """Selector for the two auto-accepting Wi-Fi stream listeners."""
+    selector = selectors.DefaultSelector()
+    try:
+        selector.register(faro_listener, selectors.EVENT_READ, "faro_listener")
+        selector.register(imu_listener, selectors.EVENT_READ, "imu_listener")
     except BaseException:
         selector.close()
         raise
@@ -649,10 +858,10 @@ def parse_motor_position_response(response: str) -> float | None:
         return None
 
 
-def read_motor_position(port: serial.Serial, timeout_s: float = 2.5) -> float | None:
+def read_motor_position(port: WifiMotorPort, timeout_s: float = 2.5) -> float | None:
     """送出 p，將韌體回傳的 POS_CDEG 轉為多圈角度；完成的讀取失敗回傳 None。
 
-    必須收完本筆交易的結束回覆，避免下一次誤用舊位置；交易未結束則拋出超時。
+    完整失敗回覆可重試；交易未結束則拋出超時，避免把延遲回覆當成新位置。
     """
     print("Reading actual multi-turn motor angle (command p / CAN 0x92).")
     port.write(b"p\n")
@@ -671,7 +880,7 @@ def read_motor_position(port: serial.Serial, timeout_s: float = 2.5) -> float | 
         # Consume the whole p response before permitting another transaction.
         if response == "Motor position read failed":
             return None
-    raise TimeoutError("Motor position response did not finish; serial transaction is unsynchronized.")
+    raise TimeoutError("Motor position response did not finish; Wi-Fi transaction is unsynchronized.")
 
 
 def is_position_command_failure(response: str) -> bool:
@@ -683,23 +892,38 @@ def is_position_command_failure(response: str) -> bool:
             "Increment TX failed",
             "Increment TX queue failed",
             "Increment command failed",
+            "Target command failed",
+            "Invalid command.",
         )
     )
 
 
+class PositionCommandNotSent(RuntimeError):
+    """Firmware explicitly cancelled before transmitting a motion frame."""
+
+
 def send_position_step(
-    port: serial.Serial | None,
-    delta_deg: float,
+    port: WifiMotorPort | None,
+    target_deg: float,
     speed_dps: int,
     sequence: int,
     imu_timestamp_ns: int,
 ) -> bool | None:
-    """送出 n 增量指令；True 表示傳送已確認，False 表示失敗，None 表示結果不明。
+    """只送出 t 絕對目標；True 表示傳送已確認，False 表示失敗，None 表示結果不明。
 
     指令依序包含角度、速度、序號、IMU 時間及主機時間；不等待馬達轉到定位。
     dry-run（port 為 None）只列印指令並回傳 True，不代表收到硬體傳送確認。
+    target_deg 是馬達多圈座標，不是相對轉角；不在此函式讀位置或累加角度。
     """
-    command = f"n {delta_deg:.3f} {speed_dps} {sequence} {imu_timestamp_ns} {time.time_ns()}"
+    if not math.isfinite(target_deg) or not 1 <= speed_dps <= 720:
+        raise ValueError("Motor target must be finite; speed must be 1..720 dps")
+    scaled = target_deg * 100.0
+    if not math.isfinite(scaled):
+        raise ValueError("Motor target is outside the signed 32-bit CAN range")
+    target_cdeg = int(math.copysign(math.floor(abs(scaled) + 0.5), scaled))
+    if not -(1 << 31) <= target_cdeg < (1 << 31):
+        raise ValueError("Motor target is outside the signed 32-bit CAN range")
+    command = f"t {target_cdeg / 100:.2f} {speed_dps} {sequence} {imu_timestamp_ns} {time.time_ns()}"
     if port is None:
         print(f"MOTOR> {command} (dry run)")
         return True
@@ -713,7 +937,15 @@ def send_position_step(
             continue
         response = raw.decode("utf-8", errors="replace").rstrip()
         print(f"ESP32> {response}")
+        if response == "Increment command failed: motor position unavailable; no move sent.":
+            raise PositionCommandNotSent(response)
         fields = response.split(",", 2)
+        if len(fields) == 3 and fields[0] == "RESULT" and fields[1] == str(sequence):
+            result = fields[2].split(",", 1)[0]
+            if result == "OK":
+                return True
+            if result in ("FAILED", "REJECTED", "SUPERSEDED"):
+                return False
         if len(fields) > 1 and fields[0] == "LAT" and fields[1] == str(sequence):
             return True
         if is_position_command_failure(response):
@@ -721,76 +953,142 @@ def send_position_step(
     return None
 
 
-def send_soft_stop(port: serial.Serial | None) -> None:
+def send_zero_speed(port: WifiMotorPort, timeout_s: float = 2.5) -> bool:
+    """Finish m 0 ACK/RX transaction; encoder samples separately prove settling."""
+    try:
+        port.write(b"m 0\n")
+        port.flush()
+        print("MOTOR> m 0 (startup search stop)")
+        deadline = time.monotonic() + timeout_s
+        acknowledged = received_reply = False
+        while time.monotonic() < deadline:
+            raw = port.readline()
+            if not raw:
+                continue
+            response = raw.decode("utf-8", errors="replace").rstrip()
+            print(f"ESP32> {response}")
+            if response == "TX ACK: OK":
+                acknowledged = True
+            if response.startswith(("RX id=0x141 dlc=8 data=", "RX id=0x241 dlc=8 data=")):
+                data = bytes.fromhex(response.split("data=", 1)[1])
+                if acknowledged and len(data) == 8 and data[0] == 0xA2:
+                    received_reply = True
+            if acknowledged and received_reply:
+                return True
+            if ("TX failed" in response or "TX queue failed" in response
+                    or "Speed command failed" in response or "MOTOR_STOP_PENDING" in response
+                    or response == "RX timeout"):
+                return False
+    except (OSError, ValueError) as error:
+        print(f"Startup zero-speed transaction failed: {error}")
+    return False
+
+
+def send_soft_stop(port: WifiMotorPort | None) -> None:
     if port is None:
         return
     try:
         port.write(b"s\n")
         port.flush()
         print("MOTOR> s (soft stop)")
-    except serial.SerialException as error:
+    except OSError as error:
         print(f"Could not send soft stop: {error}")
 
 
+def run_motor_test(args: argparse.Namespace) -> int:
+    """Check authenticated Wi-Fi and read-only CAN replies without starting sensors."""
+    print("Motor-only Wi-Fi test: p and r (read-only; no movement).")
+    try:
+        port = WifiMotorPort(args.esp_host, args.esp_tcp_port)
+        try:
+            position = read_motor_position(port)
+            if position is None:
+                print("Motor position read failed.")
+                return 1
+            port.write(b"r\n")
+            port.flush()
+            deadline = time.monotonic() + 2.5
+            while time.monotonic() < deadline:
+                raw = port.readline()
+                if not raw:
+                    continue
+                response = raw.decode("utf-8", errors="replace").rstrip()
+                print(f"ESP32> {response}")
+                if response.startswith("MF5015V2 temp="):
+                    print(f"Wi-Fi and motor CAN readback OK; position={position:+.2f} deg")
+                    return 0
+                if response.startswith("TX failed:") or response == "TX queue failed":
+                    break
+            print("Motor status read did not complete.")
+            return 1
+        finally:
+            port.close()
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"Motor-only Wi-Fi test failed: {error}")
+        return 1
+
+
 def run(args: argparse.Namespace) -> int:
-    """管理感測器、Tracker TCP 與馬達 Serial，執行配對資料及編碼器回授控制。"""
+    """監聽本機 tracker_simulator.py 轉送的兩路感測資料。"""
     try:
         faro_listener = open_faro_listener(args.faro_bind_host)
+        imu_listener = open_tcp_listener(IMU_BIND_HOST, IMU_BIND_PORT)
     except OSError as error:
-        print(f"Cannot listen for FARO adapter on {args.faro_bind_host}:{FARO_BIND_PORT}: {error}")
+        if "faro_listener" in locals():
+            faro_listener.close()
+        print(f"Cannot listen for FARO/IMU data: {error}")
         return 1
 
-    print(f"Waiting for FARO JSON adapter on {args.faro_bind_host}:{FARO_BIND_PORT}.")
-    print("Expected each line: {\"distance_mm\":...,\"azimuth_deg\":...,\"zenith_deg\":...,\"timestamp_ns\":...}")
-    sensor_session: RemoteSensorSession | None = None
-    try:
-        sensor_session = open_remote_sensor_connection(args)
-        sensor = sensor_session.sensor_socket
-    except (OSError, RuntimeError, paramiko.SSHException, ValueError) as error:
-        faro_listener.close()
-        print(f"Cannot start/connect to the remote Xsens reader through SSH: {error}")
-        return 1
+    print(f"Waiting for FARO JSON on {args.faro_bind_host}:{FARO_BIND_PORT} and IMU JSON on {IMU_BIND_HOST}:{IMU_BIND_PORT}.")
+    print("Local tracker_simulator.py forwards the streams to this controller.")
 
-    motor_port: serial.Serial | None = None
+    startup_search = None
+    if args.arm and getattr(args, "startup_search", STARTUP_SEARCH_ENABLED):
+        startup_search = StartupSearch(
+            speed_dps=STARTUP_SEARCH_SPEED_DPS,
+            step_deg=STARTUP_SEARCH_STEP_DEG,
+            sweep_deg=STARTUP_SEARCH_SWEEP_DEG,
+            stop_margin_deg=STARTUP_SEARCH_STOP_MARGIN_DEG,
+        )
+    initial_stop_confirmed = startup_search is None
+    next_initial_stop_at = 0.0
+    motor_port: WifiMotorPort | None = None
+    motor_stream: StreamingMotorClient | None = None
     startup_motor_position_deg: float | None = 0.0
     if args.arm:
         try:
-            motor_port = serial.Serial()
-            motor_port.port = args.esp_port
-            motor_port.baudrate = SERIAL_BAUD
-            motor_port.timeout = 0.02
-            motor_port.write_timeout = 1.0
-            motor_port.dtr = False
-            motor_port.rts = False
-            motor_port.open()
-            motor_port.reset_input_buffer()
-            startup_motor_position_deg = read_motor_position(motor_port)
-        except (OSError, serial.SerialException, RuntimeError) as error:
+            motor_port = WifiMotorPort(args.esp_host, args.esp_tcp_port)
+            startup_motor_position_deg = (read_motor_position(motor_port)
+                                          if startup_search is None else None)
+        except (OSError, ValueError, RuntimeError) as error:
             if motor_port is not None and motor_port.is_open:
                 motor_port.close()
-            sensor_session.close()
+            imu_listener.close()
             faro_listener.close()
             print(error)
             return 1
 
     try:
-        selector = create_follow_selector(faro_listener, sensor)
+        selector = create_wifi_follow_selector(faro_listener, imu_listener)
     except (OSError, ValueError) as error:
         if motor_port is not None and motor_port.is_open:
             motor_port.close()
-        sensor_session.close()
+        imu_listener.close()
         faro_listener.close()
         print(f"Cannot initialize FARO/IMU socket selector: {error}")
         return 1
-    buffers: dict[socket.socket, bytearray] = {sensor: bytearray()}
+    buffers: dict[socket.socket, bytearray] = {}
     yaw_publisher = YawTelemetryPublisher(YAW_TELEMETRY_HOST, YAW_TELEMETRY_PORT)
     yaw_publisher.start()
     faro_socket: socket.socket | None = None
+    imu_socket: socket.socket | None = None
     latest_imu: dict[str, float] | None = None
     latest_faro: dict[str, float | int] | None = None
     imu_received_at = faro_received_at = 0.0
     target_motor_position: float | None = None
     last_desired_heading: float | None = None
+    previous_raw_yaw: float | None = None
+    accepted_yaw: float | None = None
     startup_azimuth_deg: float | None = None
     startup_yaw_deg: float | None = None
     latest_motor_position_deg = startup_motor_position_deg
@@ -799,8 +1097,10 @@ def run(args: argparse.Namespace) -> int:
     commanded_target: float | None = None
     last_encoder_progress_at: float | None = None
     wrong_way_samples = 0
+    wrong_way_displacement = 0.0
     commanded_direction = 0
-    direction_grace_samples = 0
+    direction_grace_until = 0.0
+    direction_grace_origin = 0.0
     last_pair: tuple[int, int] | None = None
     last_good_pair_at: float | None = None
     last_report_at = 0.0
@@ -808,26 +1108,61 @@ def run(args: argparse.Namespace) -> int:
     misses = sequence = 0
     may_need_stop = False
     exit_code = 0
+    next_search_feedback_at = 0.0
+    last_feedback_received_at: float | None = None
+    last_feedback_warning_at = float("-inf")
+    # 在 run() 時讀取常數，測試可以 patch 模組常數。
+    azimuth_rate = SourceRateEstimator(
+        FEEDFORWARD_RATE_WINDOW_S, FEEDFORWARD_MIN_SPAN_S, FEEDFORWARD_MAX_GAP_S)
+    yaw_rate = SourceRateEstimator(
+        FEEDFORWARD_RATE_WINDOW_S, FEEDFORWARD_MIN_SPAN_S, FEEDFORWARD_MAX_GAP_S)
+    feedforward_lead = 0.0
 
     print("Mode: ARMED" if args.arm else "Mode: DRY RUN (default; no motor commands).")
     print("Mode: FARO distance/Azimuth/Zenith; tracker origin is assumed.")
-    print("Startup assumption: current motor direction is already aligned toward the tracker.")
+    if startup_search is not None:
+        print("Startup measurement acquisition enabled: stop, search, settle, then follow.")
+        print("SDK simulation verifies the acquisition workflow, not SMR optical centering.")
+        print("Search is one-way, with a 5-degree stopping reserve inside a one-turn budget; no automatic restart.")
+    else:
+        print("Startup assumption: current motor direction is already aligned toward the tracker.")
     if args.arm:
         if startup_motor_position_deg is None:
-            print("Initial motor angle unavailable; keeping the process running and retrying p every second.")
+            if startup_search is not None:
+                print("Startup precheck: complete m 0 before p; no sweep until encoder feedback is available.")
+            else:
+                print("Initial motor angle unavailable; keeping the process running and retrying p every second.")
         else:
             print(f"Startup motor multi-turn position={startup_motor_position_deg:+.2f} deg.")
     print("Xsens and FARO heading frames are assumed aligned.")
+
+    def accept_imu_yaw(sample: dict | None) -> None:
+        nonlocal previous_raw_yaw, accepted_yaw
+        if sample is None:
+            previous_raw_yaw = None
+            return
+        current_raw_yaw = float(sample["yaw_deg"])
+        if previous_raw_yaw is None:
+            previous_raw_yaw = current_raw_yaw
+            if accepted_yaw is None:
+                accepted_yaw = current_raw_yaw
+        else:
+            previous_raw_yaw, accepted_yaw = filter_yaw_step(
+                previous_raw_yaw, accepted_yaw, current_raw_yaw
+            )
 
     def process_pair(now: float) -> None:
         nonlocal target_motor_position, last_desired_heading
         nonlocal startup_azimuth_deg, startup_yaw_deg, next_position_feedback_at
         nonlocal latest_motor_position_deg, commanded_target, wrong_way_samples
-        nonlocal commanded_direction, direction_grace_samples
+        nonlocal wrong_way_displacement
+        nonlocal commanded_direction, direction_grace_until, direction_grace_origin
         nonlocal last_encoder_progress_at, last_pair
         nonlocal last_report_at, last_good_pair_at, misses, sequence, may_need_stop, exit_code
         nonlocal stale_wait_reported
-        if latest_imu is None or latest_faro is None:
+        nonlocal last_feedback_received_at, last_feedback_warning_at
+        nonlocal feedforward_lead
+        if latest_imu is None or latest_faro is None or accepted_yaw is None:
             return
         if not received_samples_are_pairable(
             now,
@@ -850,12 +1185,15 @@ def run(args: argparse.Namespace) -> int:
             stale_wait_reported = False
         desired = desired_motor_angle_from_azimuth(
             float(latest_faro["azimuth_deg"]),
-            latest_imu["yaw_deg"],
+            accepted_yaw,
         )
         if target_motor_position is None:
             target_motor_position = startup_motor_position_deg
             commanded_target = startup_motor_position_deg
             last_desired_heading = desired
+            # 基準那一對是第一個角速度樣本：提前量為 0，不會有起始移動。
+            azimuth_rate.reset()
+            yaw_rate.reset()
             startup_azimuth_deg = float(latest_faro["azimuth_deg"])
             startup_yaw_deg = float(latest_imu["yaw_deg"])
             if motor_port is not None:
@@ -868,11 +1206,24 @@ def run(args: argparse.Namespace) -> int:
             target_motor_position, last_desired_heading = accumulate_heading_target(
                 float(target_motor_position), float(last_desired_heading), desired
             )
+        # desired = azimuth + 180 - yaw，所以 d(目標)/dt = d(azimuth)/dt - d(yaw)/dt。
+        azimuth_rate.update(int(latest_faro["source_time_ns"]), float(latest_faro["azimuth_deg"]))
+        yaw_rate.update(int(latest_imu["source_time_ns"]), float(accepted_yaw))
+        target_rate_dps = 0.0
+        if now - faro_received_at <= FEEDFORWARD_MAX_GAP_S:
+            target_rate_dps += azimuth_rate.rate_dps()
+        if now - imu_received_at <= FEEDFORWARD_MAX_GAP_S:
+            target_rate_dps -= yaw_rate.rate_dps()
+        feedforward_lead = feedforward_lead_deg(
+            target_rate_dps, FEEDFORWARD_LEAD_S, FEEDFORWARD_MAX_LEAD_DEG)
+        # 運動監督（死區、方向、停滯、反向、45° 檢查）用實際送給馬達的目標；
+        # 指向誤差的回報保留幾何目標。
+        control_target = float(target_motor_position) + feedforward_lead
+        command_speed_dps = matched_speed_dps(target_rate_dps, args.speed_dps)
 
         if motor_port is None:
             # Dry run follows the same position target, but cannot claim encoder feedback.
             feedback_position = latest_motor_position_deg
-            encoder_delta = 0.0
             do_feedback = now >= (next_position_feedback_at or 0.0)
         else:
             do_feedback = (
@@ -882,22 +1233,27 @@ def run(args: argparse.Namespace) -> int:
 
         if do_feedback:
             previous_feedback_position = latest_motor_position_deg
+            new_encoder_sample = motor_port is None
             if motor_port is not None:
-                # A p transaction can take 1.6 s on the ESP32 failure path.
-                # Finish that transaction before issuing another p or n.
-                actual_position = read_motor_position(motor_port)
-                next_position_feedback_at = time.monotonic() + POSITION_CORRECTION_PERIOD_S
+                state = motor_stream.snapshot()
+                actual_position = state.position_deg
+                new_encoder_sample = (
+                    state.position_received_at is not None
+                    and state.position_received_at != last_feedback_received_at
+                )
+                last_feedback_received_at = state.position_received_at
+                next_position_feedback_at = now + POSITION_CORRECTION_PERIOD_S
                 if actual_position is None:
-                    misses += 1
-                    print(f"Position feedback failed ({misses}/{args.max_misses}); no move sent.")
-                    if misses >= args.max_misses:
-                        print("Maximum consecutive position feedback failures reached; stopping.")
-                        exit_code = 1
                     return
-                misses = 0
-                encoder_delta = actual_position - latest_motor_position_deg
-                if abs(encoder_delta) >= ENCODER_PROGRESS_THRESHOLD_DEG:
-                    last_encoder_progress_at = time.monotonic()
+                if (state.position_received_at is None or now - state.position_received_at > 1.0):
+                    if now - last_feedback_warning_at >= 1.0:
+                        print("Encoder telemetry unavailable/stale; using last known position, not a new measurement. "
+                              "Latest continuous absolute targets continue without feedback clipping.")
+                        last_feedback_warning_at = now
+                if new_encoder_sample:
+                    encoder_delta = actual_position - latest_motor_position_deg
+                    if abs(encoder_delta) >= ENCODER_PROGRESS_THRESHOLD_DEG:
+                        last_encoder_progress_at = now
                 latest_motor_position_deg = actual_position
                 feedback_position = actual_position
             else:
@@ -913,41 +1269,24 @@ def run(args: argparse.Namespace) -> int:
                 print("Position feedback took too long; skipping correction on stale sensor data.")
             else:
                 encoder_error = float(commanded_target) - feedback_position
-                correction_limit = min(args.max_step_deg, args.speed_dps * POSITION_CORRECTION_PERIOD_S)
-                correction = bounded_position_correction(
-                    float(target_motor_position), feedback_position, correction_limit
+                target_error = control_target - feedback_position
+                # Feedback is telemetry, not the origin of a new incremental move.
+                # Clipping around a 1 Hz sample would hold turns at an obsolete waypoint.
+                next_target = math.copysign(
+                    math.floor(abs(control_target) * 100.0 + 0.5) / 100.0,
+                    control_target,
                 )
-                send_correction = correction != 0.0 and abs(correction) >= args.angle_deadband
-                next_direction = 1 if correction > 0.0 else -1
-                reversing = send_correction and commanded_direction not in (0, next_direction)
-                if abs(encoder_error) > MAX_POSITION_TRACKING_ERROR_DEG:
-                    print(
-                        f"Encoder tracking error {encoder_error:+.2f} deg exceeds "
-                        f"{MAX_POSITION_TRACKING_ERROR_DEG:.1f} deg; stopping."
-                    )
-                    exit_code = 1
-                elif direction_grace_samples > 0 or reversing:
-                    # Do not count old-direction inertia as a new-direction fault.
-                    direction_grace_samples = max(0, direction_grace_samples - 1)
-                    wrong_way_samples = 0
-                elif encoder_moved_opposite_command(
-                    previous_feedback_position, feedback_position,
-                    float(commanded_target), max(args.angle_deadband, 0.2),
-                ):
-                    wrong_way_samples += 1
-                    print(
-                        f"Opposite encoder motion ({wrong_way_samples}/{MAX_WRONG_WAY_SAMPLES}): "
-                        f"previous={previous_feedback_position:+.2f} deg "
-                        f"actual={feedback_position:+.2f} deg "
-                        f"command target={commanded_target:+.2f} deg."
-                    )
-                    if wrong_way_samples >= MAX_WRONG_WAY_SAMPLES:
-                        print("Encoder is moving away from the commanded position; stopping.")
-                        exit_code = 1
-                else:
-                    wrong_way_samples = 0
-
-                if abs(encoder_error) <= max(args.angle_deadband, 0.2):
+                correction = next_target - feedback_position
+                previous_target_pending = abs(encoder_error) > max(args.angle_deadband, 0.2)
+                send_correction = (
+                    abs(next_target - float(commanded_target)) >= 0.005
+                    and (abs(correction) >= args.angle_deadband or previous_target_pending)
+                )
+                latest_target_reached = (
+                    abs(target_error) <= max(args.angle_deadband, 0.005)
+                )
+                # Unchanged targets need no replay; changed targets replace them immediately.
+                if latest_target_reached or abs(encoder_error) <= max(args.angle_deadband, 0.2):
                     last_encoder_progress_at = None
                 elif last_encoder_progress_at is None:
                     last_encoder_progress_at = time.monotonic()
@@ -955,14 +1294,59 @@ def run(args: argparse.Namespace) -> int:
                     print(
                         f"Encoder made no progress for {MOTOR_STALL_TIMEOUT_S:.1f}s while "
                         f"following commanded target={commanded_target:+.2f} deg "
-                        f"(actual={feedback_position:+.2f} deg); stopping."
+                        f"(actual={feedback_position:+.2f} deg); "
+                        "waiting for a changed latest target without exiting."
+                    )
+                    last_encoder_progress_at = time.monotonic()
+                next_direction = 1 if correction > 0.0 else (-1 if correction < 0.0 else 0)
+                reversing = send_correction and commanded_direction not in (0, next_direction)
+                feedback_now = time.monotonic()
+                start_reversal_grace = reversing and feedback_now >= direction_grace_until
+                reversal_grace = (
+                    feedback_now < direction_grace_until
+                    and abs(feedback_position - direction_grace_origin) <= REVERSAL_GRACE_DISTANCE_DEG
+                )
+                if new_encoder_sample and abs(encoder_error) > MAX_POSITION_TRACKING_ERROR_DEG:
+                    print(
+                        f"Encoder tracking error {encoder_error:+.2f} deg exceeds "
+                        f"{MAX_POSITION_TRACKING_ERROR_DEG:.1f} deg; stopping."
                     )
                     exit_code = 1
+                elif latest_target_reached:
+                    wrong_way_samples = 0
+                    wrong_way_displacement = 0.0
+                elif reversal_grace or start_reversal_grace:
+                    # Allow bounded braking inertia, never a sample-rate-dependent grace.
+                    wrong_way_samples = 0
+                    wrong_way_displacement = 0.0
+                elif (
+                    new_encoder_sample
+                    and abs(float(commanded_target) - previous_feedback_position)
+                    > max(args.angle_deadband, 0.2)
+                    and (feedback_position - previous_feedback_position)
+                    * (float(commanded_target) - previous_feedback_position) < 0.0
+                ):
+                    wrong_way_displacement += abs(feedback_position - previous_feedback_position)
+                    if wrong_way_displacement + 1e-9 >= ENCODER_PROGRESS_THRESHOLD_DEG:
+                        wrong_way_samples += 1
+                        wrong_way_displacement = 0.0
+                        print(
+                            f"Opposite encoder motion ({wrong_way_samples}/{MAX_WRONG_WAY_SAMPLES}): "
+                            f"previous={previous_feedback_position:+.2f} deg "
+                            f"actual={feedback_position:+.2f} deg "
+                            f"command target={commanded_target:+.2f} deg."
+                        )
+                    if wrong_way_samples >= MAX_WRONG_WAY_SAMPLES:
+                        print("Encoder is moving away from the commanded position; stopping.")
+                        exit_code = 1
+                elif new_encoder_sample and feedback_position != previous_feedback_position:
+                    wrong_way_samples = 0
+                    wrong_way_displacement = 0.0
 
                 if exit_code != 0:
                     return
                 if not send_correction:
-                    if abs(encoder_error) <= max(args.angle_deadband, 0.2):
+                    if latest_target_reached:
                         misses = 0
                         print(
                             f"Position check OK: target={target_motor_position:+.2f} deg "
@@ -980,36 +1364,29 @@ def run(args: argparse.Namespace) -> int:
                     may_need_stop = motor_port is not None
                     print(
                         f"Position command: target={target_motor_position:+.2f} deg "
+                        f"lead={feedforward_lead:+.2f} deg "
                         f"commanded={commanded_target:+.2f} deg next={correction:+.2f} deg "
                         f"encoder={feedback_position:+.2f} deg "
-                        f"step={correction:+.2f} deg at {args.speed_dps} dps."
+                        f"step={correction:+.2f} deg at {command_speed_dps} dps."
                     )
-                    command_result = send_position_step(
-                        motor_port, correction, args.speed_dps, sequence,
-                        int(latest_imu["source_time_ns"]),
-                    )
-                    if command_result is True:
-                        # TX confirmation does not mean the motor reached this point.
-                        commanded_target = feedback_position + correction
-                        if reversing:
-                            direction_grace_samples = 1
-                            wrong_way_samples = 0
-                        commanded_direction = next_direction
-                        if motor_port is None:
-                            latest_motor_position_deg += correction
-                            feedback_position = latest_motor_position_deg
-                        if last_encoder_progress_at is None:
-                            last_encoder_progress_at = time.monotonic()
-                        misses = 0
-                    elif command_result is None:
-                        print("Correction command outcome is ambiguous; not retrying it.")
-                        exit_code = 1
-                    else:
-                        print(
-                            "Correction TX was not confirmed; treating the relative move as ambiguous "
-                            "and stopping without retry."
-                        )
-                        exit_code = 1
+                    if motor_stream is not None:
+                        motor_stream.publish_target(next_target, command_speed_dps, sequence,
+                                                    int(latest_imu["source_time_ns"]))
+                    # Submitted is not acknowledged: results arrive independently.
+                    next_position_feedback_at = now + POSITION_CORRECTION_PERIOD_S
+                    commanded_target = next_target
+                    if start_reversal_grace:
+                        direction_grace_until = now + REVERSAL_GRACE_S
+                        direction_grace_origin = feedback_position
+                        wrong_way_samples = 0
+                        wrong_way_displacement = 0.0
+                    commanded_direction = next_direction
+                    if motor_port is None:
+                        latest_motor_position_deg += correction
+                        feedback_position = latest_motor_position_deg
+                    if last_encoder_progress_at is None:
+                        last_encoder_progress_at = now
+                    misses = 0
 
         motor_heading = None
         if startup_azimuth_deg is not None and startup_yaw_deg is not None:
@@ -1035,53 +1412,99 @@ def run(args: argparse.Namespace) -> int:
                 f"distance={latest_faro['distance_mm']} mm zenith={latest_faro['zenith_deg']} deg"
             )
             print(f"FARO {tracker_values} yaw={latest_imu['yaw_deg']:+.2f} "
+                  f"used_yaw={accepted_yaw:+.2f} "
                   f"target={desired:+.2f} motor_heading={motor_heading!s} "
                   f"pending={pending:+.2f} deg source_skew={source_skew_ms:.1f} ms")
             last_report_at = now
 
     try:
         while exit_code == 0:
-            events = selector.select(timeout=0.05)
+            if motor_stream is not None:
+                for message in motor_stream.drain_messages():
+                    print(message if message.startswith("MOTOR>") else f"ESP32> {message}")
+                state = motor_stream.snapshot()
+                if state.fault:
+                    # The stream thread writes one s (bounded) or, if a motion line was
+                    # half written / the stop cannot complete, closes the connection so
+                    # the firmware disconnect protection stops; no further motion.
+                    print(f"Motor CAN/ESP fault ({state.fault}); stop requested, "
+                          "following ended. Confirm the motor has physically stopped.")
+                    exit_code = 1
+                    break
+                if state.error:
+                    raise ConnectionError(state.error)
+            events = selector.select(timeout=POSITION_CORRECTION_PERIOD_S)
             for key, _ in events:
                 channel = key.fileobj
-                if key.data == "faro_listener":
-                    connection, address = faro_listener.accept()
-                    if faro_socket is not None:
+                if key.data in ("faro_listener", "imu_listener"):
+                    listener = faro_listener if key.data == "faro_listener" else imu_listener
+                    stream = "faro" if key.data == "faro_listener" else "imu"
+                    connection, address = listener.accept()
+                    current = faro_socket if stream == "faro" else imu_socket
+                    if current is not None:
                         connection.close()
-                        print("Rejected an extra FARO adapter connection.")
+                        print(f"Rejected an extra {stream.upper()} source connection.")
                         continue
-                    faro_socket = connection
-                    faro_socket.setblocking(False)
-                    buffers[faro_socket] = bytearray()
-                    selector.register(faro_socket, selectors.EVENT_READ, "faro")
-                    print(f"FARO adapter connected from {address[0]}:{address[1]}.")
+                    connection.setblocking(False)
+                    if stream == "faro":
+                        faro_socket = connection
+                    else:
+                        imu_socket = connection
+                    buffers[connection] = bytearray()
+                    selector.register(connection, selectors.EVENT_READ, stream)
+                    print(f"{stream.upper()} source connected from {address[0]}:{address[1]}.")
                     continue
 
                 try:
                     sample, sample_received_at = drain_latest_sample(
-                        channel, buffers[channel], key.data, args.faro_mode
+                        channel, buffers.setdefault(channel, bytearray()), key.data, args.faro_mode,
+                        accept_imu_yaw if key.data == "imu" else None,
                     )
                 except ConnectionError:
-                    if key.data != "faro":
-                        raise
                     selector.unregister(channel)
                     buffers.pop(channel, None)
                     channel.close()
-                    faro_socket = None
-                    latest_faro = None
-                    faro_received_at = 0.0
-                    print("FARO adapter disconnected; follow process remains active and waits for reconnect.")
+                    if key.data == "faro":
+                        faro_socket = None
+                        latest_faro = None
+                        faro_received_at = 0.0
+                    else:
+                        imu_socket = None
+                        latest_imu = None
+                        imu_received_at = 0.0
+                        previous_raw_yaw = None
+                    print(f"{key.data.upper()} source disconnected; waiting for automatic reconnect.")
                     continue
                 if sample is None:
+                    if sample_received_at is not None:
+                        if key.data == "imu":
+                            latest_imu = None
+                            imu_received_at = 0.0
+                        else:
+                            latest_faro = None
+                            faro_received_at = 0.0
                     continue
                 if key.data == "imu":
                     latest_imu = sample
                     imu_received_at = sample_received_at
                 else:
+                    if (latest_faro is not None and int(sample["source_time_ns"])
+                            <= int(latest_faro["source_time_ns"])):
+                        continue
                     latest_faro = sample
                     faro_received_at = sample_received_at
 
             now = time.monotonic()
+            if not initial_stop_confirmed:
+                if now < next_initial_stop_at:
+                    continue
+                may_need_stop = True
+                initial_stop_confirmed = send_zero_speed(motor_port)
+                next_initial_stop_at = time.monotonic() + STARTUP_POSITION_RETRY_S
+                if not initial_stop_confirmed:
+                    print("Initial zero-speed transaction incomplete; no scan or p request sent. Retrying m 0.")
+                    continue
+                next_startup_position_read_at = time.monotonic()
             if startup_motor_position_deg is None:
                 if now >= next_startup_position_read_at:
                     position = read_motor_position(motor_port)
@@ -1089,12 +1512,73 @@ def run(args: argparse.Namespace) -> int:
                     if position is not None:
                         startup_motor_position_deg = position
                         latest_motor_position_deg = position
+                        if startup_search is not None:
+                            startup_search.confirm_initial_stop(time.monotonic())
                         print(f"Startup motor multi-turn position={position:+.2f} deg; ready for fresh sensor data.")
                     else:
                         print("Still waiting for initial motor angle; retrying without exiting.")
                 # Keep draining sensors while waiting; establish the heading
                 # baseline with a fresh pair after the motor angle is known.
                 continue
+            if startup_search is not None and startup_search.phase != "ready":
+                if now < next_search_feedback_at:
+                    continue
+                next_search_feedback_at = now + STARTUP_SEARCH_FEEDBACK_S
+                position = read_motor_position(motor_port)
+                if position is None:
+                    startup_search.feedback_unavailable(time.monotonic())
+                    next_search_feedback_at = time.monotonic() + STARTUP_POSITION_RETRY_S
+                    print("Startup position feedback unavailable; no move sent; retrying without exiting.")
+                    continue
+                else:
+                    now = time.monotonic()
+                    previous_phase = startup_search.phase
+                    imu_fresh = (latest_imu is not None and accepted_yaw is not None
+                                 and 0 <= now - imu_received_at <= args.max_age_ms / 1000.0)
+                    faro_fresh = (latest_faro is not None
+                                  and 0 <= now - faro_received_at <= args.max_age_ms / 1000.0)
+                    action = startup_search.advance(
+                        now=now, position_deg=position, imu_fresh=imu_fresh,
+                        faro_connected=faro_socket is not None, faro_fresh=faro_fresh,
+                        measurement_id=(latest_faro.get("measurement_id") if latest_faro else None),
+                        faro_received_at=faro_received_at,
+                    )
+                    if action is not None:
+                        may_need_stop = True
+                        if action.kind == "stop":
+                            confirmed = send_zero_speed(motor_port)
+                        else:
+                            sequence += 1
+                            try:
+                                confirmed = send_position_step(
+                                    motor_port, position + action.degrees, action.speed_dps, sequence,
+                                    int(latest_imu["source_time_ns"]),
+                                ) is True
+                            except PositionCommandNotSent:
+                                startup_search.feedback_unavailable(time.monotonic())
+                                next_search_feedback_at = time.monotonic() + STARTUP_POSITION_RETRY_S
+                                print("Search command was not sent; waiting for fresh feedback.")
+                                continue
+                        startup_search.acknowledge(action, confirmed, time.monotonic())
+                    if startup_search.phase != previous_phase:
+                        print(f"Startup acquisition: {previous_phase} -> {startup_search.phase}")
+                    if startup_search.phase == "ready":
+                        startup_motor_position_deg = latest_motor_position_deg = position
+                        may_need_stop = False
+                        print(f"Stable SDK measurement acquired at encoder={position:+.2f} deg. "
+                              "Establishing the follow reference; optical centering is not measured.")
+                if startup_search.phase == "failed":
+                    print("Startup acquisition failed: " + startup_search.reason)
+                    exit_code = 1
+                    break
+                if startup_search.phase != "ready":
+                    continue
+            if motor_port is not None and motor_stream is None:
+                motor_stream = StreamingMotorClient.adopt(
+                    motor_port, startup_motor_position_deg, stop_on_failure=True)
+                motor_stream.start()
+                print("Asynchronous motor control active: latest t target replaces old goals; "
+                      "OK results do not gate publishing; 5 consecutive FAILED results (or any REJECTED) stop.")
             process_pair(now)
             if (last_good_pair_at is not None
                     and time.monotonic() - last_good_pair_at
@@ -1107,21 +1591,40 @@ def run(args: argparse.Namespace) -> int:
                     stale_wait_reported = True
     except KeyboardInterrupt:
         print("\nStopped by user.")
-    except (OSError, ValueError, ConnectionError, serial.SerialException) as error:
+    except (OSError, ValueError, ConnectionError) as error:
         print(f"FARO follow stopped: {error}")
         exit_code = 1
     finally:
         yaw_publisher.close()
-        if may_need_stop:
-            send_soft_stop(motor_port)
+        if motor_stream is not None:
+            stop_written = motor_stream.close(send_stop=may_need_stop)
+            for message in motor_stream.drain_messages():
+                print(f"ESP32> {message}")
+            final = motor_stream.snapshot()
+            if may_need_stop or final.fault:
+                if final.stop_written or (may_need_stop and stop_written):
+                    print("Stop line written; CAN acceptance and physical stop are unconfirmed.")
+                elif final.stop_via_disconnect:
+                    print("STOP LINE NOT COMPLETED; the Wi-Fi connection was closed so the "
+                          "firmware disconnect protection must stop the motor. Unconfirmed: "
+                          "check the motor has physically stopped.")
+                else:
+                    print("STOP NOT WRITTEN; motor stop is unconfirmed.")
+        elif may_need_stop:
+            if startup_search is not None and startup_search.phase != "ready":
+                if not send_zero_speed(motor_port):
+                    print("STARTUP STOP NOT CONFIRMED; cut motor power if it is still moving.")
+            else:
+                send_soft_stop(motor_port)
         if motor_port is not None and motor_port.is_open:
             motor_port.close()
         selector.close()
         if faro_socket is not None:
             faro_socket.close()
+        if imu_socket is not None:
+            imu_socket.close()
+        imu_listener.close()
         faro_listener.close()
-        if sensor_session is not None:
-            sensor_session.close()
     return exit_code
 
 
@@ -1131,7 +1634,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.set_defaults(
         faro_mode=FARO_MODE,
-        esp_port=ESP32_PORT,
+        esp_host=ESP32_HOST,
+        esp_tcp_port=ESP32_TCP_PORT,
         sensor_ip=SENSOR_IP,
         sensor_port=SENSOR_PORT,
         remote_user=REMOTE_USER,
@@ -1139,31 +1643,25 @@ def parse_args() -> argparse.Namespace:
         remote_python=REMOTE_PYTHON,
         faro_bind_host=FARO_BIND_HOST,
         speed_dps=SPEED_DPS,
-        command_period=COMMAND_PERIOD_S,
         max_misses=MAX_MISSES,
         max_age_ms=MAX_SAMPLE_AGE_MS,
         max_arrival_skew_ms=MAX_ARRIVAL_SKEW_MS,
-        max_step_deg=MAX_STEP_DEG,
         angle_deadband=ANGLE_DEADBAND_DEG,
+        startup_search=STARTUP_SEARCH_ENABLED,
     )
     parser.add_argument("--arm", action="store_true",
-                        help="enable motor commands; dry-run is the default")
+                        help="enable startup acquisition and following; missing measurements may start a bounded search")
+    parser.add_argument("--motor_test", action="store_true",
+                        help="read motor position and state over Wi-Fi without IMU/FARO or motion")
     args = parser.parse_args()
     if args.faro_mode != "azimuth":
         parser.error("This controller accepts only FARO distance/Azimuth/Zenith measurements.")
-    numeric_values = [args.command_period, args.max_step_deg,
-                      args.angle_deadband, args.max_age_ms, args.max_arrival_skew_ms]
+    numeric_values = [args.angle_deadband, args.max_age_ms, args.max_arrival_skew_ms]
     for value in numeric_values:
         if not math.isfinite(value):
             parser.error("numeric settings must be finite")
     if not 1 <= args.speed_dps <= 720:
         parser.error("SPEED_DPS must be between 1 and 720")
-    if not 1 <= args.sensor_port <= 65535:
-        parser.error("SENSOR_PORT must be between 1 and 65535")
-    if not args.sensor_ip.strip() or not args.remote_user.strip():
-        parser.error("SENSOR_IP and REMOTE_USER cannot be empty")
-    if args.command_period <= 0 or args.max_step_deg <= 0:
-        parser.error("command period and maximum step must be positive")
     if (args.angle_deadband < 0 or args.max_age_ms <= 0
             or args.max_arrival_skew_ms <= 0):
         parser.error("deadband cannot be negative; sample age and arrival skew must be positive")
@@ -1181,4 +1679,5 @@ def parse_args() -> argparse.Namespace:
 
 
 if __name__ == "__main__":
-    raise SystemExit(run(parse_args()))
+    arguments = parse_args()
+    raise SystemExit(run_motor_test(arguments) if arguments.motor_test else run(arguments))

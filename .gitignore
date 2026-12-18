@@ -7,3 +7,9 @@ env/
 .DS_Store
 Thumbs.db
 logs/
+faro/*.local.ini
+
+# 編譯產物與本機測試工作資料夾（不提交）
+.build/
+.codex-finalizer/
+esp32/**/build/

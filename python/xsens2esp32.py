@@ -42,7 +42,7 @@ def parse_args() -> argparse.Namespace:
         help="multiply measured yaw speed to help the motor catch up (default: 1.2)",
     )
     parser.add_argument("--min-speed", type=int, default=10, help="minimum moving speed in dps (default: 10)")
-    parser.add_argument("--max-speed", type=int, default=720, help="maximum motor speed in dps (default: 720)")
+    parser.add_argument("--max-speed", type=int, default=180, help="maximum motor speed in dps (default: 180)")
     parser.add_argument("--watchdog", type=float, default=0.5, help="stop after this many seconds without yaw")
     parser.add_argument(
         "--command-period",

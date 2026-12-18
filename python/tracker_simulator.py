@@ -1,636 +1,576 @@
-"""以滑鼠模擬 XY 平面上的 IMU／SMR 移動，提供 Tracker 距離與角度資料。
+"""接收官方 FARO 與 Xsens 串流、即時顯示，並轉送到本機控制程式。
 
-此程式使用 Tkinter 圖形介面；Tracker 應設於原點 (0, 0)，橘點代表可拖曳的
-IMU／SMR 位置。位置輸入與計算使用毫米，畫面距離以公尺顯示並保留毫米精度。
-由相對 XY 計算距離及方位角，平面模擬的 Z 為 0、天頂角固定為 90 度。
+遠端來源各自連到本程式：FARO SDK publisher -> TCP 5020；Xsens reader -> TCP 5021。
+本程式從 FARO 距離／Azimuth／Zenith 計算 Tracker 原點下的 XYZ，僅以 X/Y 繪圖；
+本機以 SSH reverse-forward 接收遠端 loopback 5020/5021，再把資料交給同機
+faro_yaw_follow.py:5010/5012；不需要本機防火牆開放遠端進站。
+所有來源與目的連線皆自動重試；畫面不再產生拖曳或手動輸入的模擬座標。
 
-按「連線並開始傳送」後，將資料經 TCP 5010 傳給 faro_yaw_follow.py，
-預設傳送頻率為 100 Hz，並將傳送紀錄寫入 logs/tracker_simulator.csv。
-資料採本專案的逐行 JSON（NDJSON）格式，不是 FARO SDK 原始輸出；
-實際 Tracker 的 SDK 轉接程式需提供同樣的欄位與單位。
-TCP 5011 接收控制端回傳的 IMU yaw 及馬達方向，並以方向箭頭顯示。
-
-從專案根目錄啟動：python python/tracker_simulator.py
-控制端另執行 python python/faro_yaw_follow.py --arm，模擬器本身不直接控制馬達。
+啟動：python python/tracker_simulator.py
 """
 
 from __future__ import annotations
 
-import csv
+import getpass
 import json
 import math
+import os
 import queue
 import socket
 import threading
 import time
 import tkinter as tk
-from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import ttk
+
+try:
+    from .ssh_reverse_tunnel import SSHReverseTunnel
+except ImportError:
+    from ssh_reverse_tunnel import SSHReverseTunnel
 
 
-DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 5010
-YAW_TELEMETRY_HOST = "127.0.0.1"
+# Local loopback listeners; the SSH reverse tunnel carries remote samples here.
+FARO_SOURCE_BIND = "127.0.0.1"
+FARO_SOURCE_PORT = 5020
+IMU_SOURCE_BIND = "127.0.0.1"
+IMU_SOURCE_PORT = 5021
+FOLLOW_HOST = os.environ.get("SMR_FOLLOW_HOST", "127.0.0.1")
+FOLLOW_FARO_PORT = 5010
+FOLLOW_IMU_PORT = 5012
+YAW_TELEMETRY_BIND = "127.0.0.1"
 YAW_TELEMETRY_PORT = 5011
-DEFAULT_RATE_HZ = 100.0
-LOG_PATH = Path(__file__).resolve().parents[1] / "logs" / "tracker_simulator.csv"
-LOG_FIELDS = (
-    "timestamp_ns", "tracker_x_mm", "tracker_y_mm", "imu_x_mm", "imu_y_mm",
-    "x_mm", "y_mm", "distance_mm", "azimuth_deg", "zenith_deg", "valid",
-)
-TRACKER_OUTPUT_FIELDS = (
-    "distance_mm", "azimuth_deg", "zenith_deg", "valid", "timestamp_ns",
-)
+REMOTE_HOST = "10.127.162.57"
+REMOTE_USER = "pmc64"
+
+CONNECT_TIMEOUT_S = 1.0
+RECONNECT_DELAY_S = 0.5
+MAX_LINE_BYTES = 65536
+DEFAULT_VIEW_SCALE = 100.0  # mm per 100 px
+MIN_VIEW_SCALE = 1.0
+MAX_VIEW_SCALE = 1_000_000.0
+ZOOM_FACTOR = 1.25
 
 
-def make_measurement(
-    tracker_x_mm: float,
-    tracker_y_mm: float,
-    imu_x_mm: float,
-    imu_y_mm: float,
-    timestamp_ns: int | None = None,
-) -> dict[str, float | int | bool | None]:
-    """由 Tracker 與 IMU 的 XY 毫米座標，計算距離、角度及有效狀態。"""
-    coordinates = (tracker_x_mm, tracker_y_mm, imu_x_mm, imu_y_mm)
-    if not all(math.isfinite(value) for value in coordinates):
-        raise ValueError("coordinates must be finite")
-
-    x_mm = imu_x_mm - tracker_x_mm
-    y_mm = imu_y_mm - tracker_y_mm
-    distance_mm = math.hypot(x_mm, y_mm)
-    valid = distance_mm >= 1.0
-    azimuth = math.degrees(math.atan2(y_mm, x_mm)) if valid else None
-    stamp = time.time_ns() if timestamp_ns is None else int(timestamp_ns)
-    if stamp <= 0:
-        raise ValueError("timestamp_ns must be positive")
-
-    return {
-        "x_mm": round(x_mm, 3),
-        "y_mm": round(y_mm, 3),
-        "z_mm": 0.0,
-        "distance_mm": round(distance_mm, 3),
-        "azimuth_deg": round(azimuth, 6) if azimuth is not None else None,
-        "zenith_deg": 90.0,
-        "timestamp_ns": stamp,
-        "valid": valid,
-    }
-
-
-def format_distance_m(distance_mm: float) -> str:
-    """將毫米距離顯示為公尺，保留小數三位，也就是 1 毫米顯示精度。"""
-    return f"{distance_mm / 1000.0:.3f} m"
-
-
-def encode_measurement_line(measurement: dict[str, object]) -> bytes:
-    """挑出距離、角度、有效狀態與時間戳記，編碼成一行 UTF-8 JSON。"""
-    payload = {key: measurement[key] for key in TRACKER_OUTPUT_FIELDS}
-    return json.dumps(
-        payload, allow_nan=False, separators=(",", ":")
-    ).encode("utf-8") + b"\n"
-
-
-def parse_yaw_telemetry_line(line: bytes) -> dict[str, float | str] | None:
-    """解析控制端的 IMU yaw 與馬達方向回報，供 UI 更新方向箭頭。"""
+def parse_faro_sdk_line(line: bytes) -> dict[str, float | int] | None:
+    """Validate a normalized official SDK sample (radians and metres)."""
     try:
         packet = json.loads(line.decode("utf-8"))
-        yaw = float(packet["yaw_deg"])
-        if packet.get("type") != "imu_yaw" or not math.isfinite(yaw):
+        if not isinstance(packet, dict):
             return None
-        sample: dict[str, float | str] = {"yaw_deg": yaw}
-        local_monotonic = float(packet.get("local_monotonic_s", time.monotonic()))
-        if not math.isfinite(local_monotonic):
+        status = packet.get("status", 0)
+        if packet.get("type", "faro_measurement") != "faro_measurement":
             return None
-        sample["local_monotonic_s"] = local_monotonic
-        if "motor_heading_deg" in packet:
-            motor_heading = float(packet["motor_heading_deg"])
-            if not math.isfinite(motor_heading):
-                return None
-            source = packet.get("motor_heading_source", "encoder")
-            if source not in ("encoder", "estimate"):
-                return None
-            sample["motor_heading_deg"] = motor_heading
-            sample["motor_heading_source"] = source
-        return sample
-    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        if status not in (0, "0", "Accurate") or isinstance(status, bool):
+            return None
+        azimuth = float(packet["azimuth_rad"])
+        zenith = float(packet["zenith_rad"])
+        distance_m = float(packet["distance_m"])
+        # Inputs must remain representable in the controller's degrees/mm units.
+        if not all(math.isfinite(value) for value in (
+            azimuth, zenith, distance_m, math.degrees(azimuth), distance_m * 1000.0,
+        )):
+            return None
+        if distance_m <= 0.0 or not 0.0 <= zenith <= math.pi:
+            return None
+        result = {
+            "azimuth_rad": azimuth,
+            "zenith_rad": zenith,
+            "distance_m": distance_m,
+            "timestamp_ns": time.time_ns(),
+        }
+        # Preserve SDK measurement identity; a new receipt time is not a new measurement.
+        source_id = packet.get("timestamp_ns")
+        if type(source_id) is int and source_id > 0:
+            result["measurement_id"] = source_id
+        return result
+    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError, OverflowError):
         return None
 
 
-def heading_arrow_endpoint(
-    x: float, y: float, yaw_deg: float, length_px: float
-) -> tuple[float, float]:
-    """Map +X/CCW yaw to a canvas endpoint where screen Y increases downward."""
-    radians = math.radians(yaw_deg)
-    return x + length_px * math.cos(radians), y - length_px * math.sin(radians)
+def faro_xyz_mm(sample: dict[str, float | int]) -> tuple[float, float, float]:
+    """Convert official spherical SDK units to Cartesian coordinates from Tracker origin."""
+    distance = float(sample["distance_m"])
+    azimuth = float(sample["azimuth_rad"])
+    zenith = float(sample["zenith_rad"])
+    horizontal = distance * math.sin(zenith)
+    return (
+        horizontal * math.cos(azimuth) * 1000.0,
+        horizontal * math.sin(azimuth) * 1000.0,
+        distance * math.cos(zenith) * 1000.0,
+    )
+
+
+def encode_faro_for_controller(sample: dict[str, float | int]) -> bytes:
+    packet = {
+        "distance_mm": float(sample["distance_m"]) * 1000.0,
+        "azimuth_deg": math.degrees(float(sample["azimuth_rad"])),
+        "zenith_deg": math.degrees(float(sample["zenith_rad"])),
+        "timestamp_ns": int(sample["timestamp_ns"]),
+        "valid": True,
+    }
+    if "measurement_id" in sample:
+        packet["measurement_id"] = int(sample["measurement_id"])
+    return json.dumps(packet, allow_nan=False, separators=(",", ":")).encode() + b"\n"
+
+
+def parse_imu_sample(line: bytes) -> tuple[dict[str, object], float] | None:
+    """Validate reader output and translate its clock to this host's arrival clock."""
+    try:
+        packet = json.loads(line.decode("utf-8"))
+        if not isinstance(packet, dict):
+            return None
+        yaw = float(packet["yaw"])
+        quaternion = tuple(float(packet[key]) for key in ("q_w", "q_x", "q_y", "q_z"))
+        norm = math.sqrt(sum(value * value for value in quaternion))
+        if packet.get("stream_version") != 1 or not math.isfinite(yaw) or not 0.9 <= norm <= 1.1:
+            return None
+        local_ns = time.time_ns()
+        source_ns = int(packet["host_read_ns"])
+        if source_ns <= 0:
+            return None
+        packet["reader_host_read_ns"] = source_ns
+        packet["host_read_ns"] = local_ns
+        packet["imu_tx_ns"] = local_ns
+        # Reject non-finite optional fields before the forwarding worker encodes JSON.
+        json.dumps(packet, allow_nan=False)
+        return packet, yaw
+    except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError, OverflowError):
+        return None
 
 
 class TrackerSimulator:
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: tk.Tk, remote_password: str) -> None:
         self.root = root
-        self.root.title("Tracker XY 模擬器")
-        self.root.geometry("1160x760")
-        self.root.minsize(900, 620)
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        root.title("FARO / Xsens 即時位置")
+        root.geometry("1100x720")
+        root.minsize(850, 580)
+        root.protocol("WM_DELETE_WINDOW", self.close)
 
-        self.tracker_x_var = tk.StringVar(value="0")
-        self.tracker_y_var = tk.StringVar(value="0")
-        self.start_imu_x_var = tk.StringVar(value="300")
-        self.start_imu_y_var = tk.StringVar(value="0")
-        self.scale_var = tk.StringVar(value="100")
-        self.host_var = tk.StringVar(value=DEFAULT_HOST)
-        self.port_var = tk.StringVar(value=str(DEFAULT_PORT))
-        self.rate_var = tk.StringVar(value=str(DEFAULT_RATE_HZ))
-        self.status_var = tk.StringVar(value="未連線；拖曳 IMU 標記可改變位置")
-        self.position_var = tk.StringVar(value="")
-        self.distance_var = tk.StringVar(value="")
-        self.azimuth_var = tk.StringVar(value="")
-        self.yaw_var = tk.StringVar(value="IMU / 馬達方向：等待 Xsens")
-
-        self.position_lock = threading.Lock()
-        self.connection_lock = threading.Lock()
-        self.tracker_position = (0.0, 0.0)
-        self.initial_imu_position = (300.0, 0.0)
-        self.imu_position = (300.0, 0.0)
-        self.client_socket: socket.socket | None = None
-        self.sender_thread: threading.Thread | None = None
         self.stop_event = threading.Event()
-        self.ui_messages: queue.Queue[tuple[str, str]] = queue.Queue()
-        self.yaw_messages: queue.Queue[dict[str, float | str]] = queue.Queue(maxsize=1)
+        self.ui_queue: queue.Queue[tuple[str, object]] = queue.Queue(maxsize=20)
+        self.forward_queues = {"faro": queue.Queue(maxsize=1), "imu": queue.Queue(maxsize=1)}
+        self.latest_lock = threading.Lock()
+        self.xyz_mm: tuple[float, float, float] | None = None
+        self.azimuth_deg: float | None = None
+        self.distance_m: float | None = None
+        self.zenith_deg: float | None = None
         self.imu_yaw_deg: float | None = None
         self.motor_heading_deg: float | None = None
         self.motor_heading_source = "encoder"
         self.motor_heading_received_at: float | None = None
-        self.yaw_server_socket: socket.socket | None = None
-        self.yaw_server_stop = threading.Event()
-        self.yaw_receiver_thread: threading.Thread | None = None
-        self.dragging_imu = False
-        self.canvas_origin = (0.0, 0.0)
-        self.imu_canvas_point = (0.0, 0.0)
+        self.view_scale = DEFAULT_VIEW_SCALE
+        self.scale_var = tk.StringVar(value=f"{DEFAULT_VIEW_SCALE:g}")
+        self.view_range_var = tk.StringVar(value="")
+        self.position_var = tk.StringVar(value="等待 FARO SDK 量測")
+        self.status_var = tk.StringVar(value="啟動自動連線；等待 FARO / Xsens 資料")
+        self.direction_var = tk.StringVar(value="等待 Xsens 姿態")
+        self.listeners: list[socket.socket] = []
+        self.threads: list[threading.Thread] = []
+        self.yaw_listener: socket.socket | None = None
+        self.remote_tunnel = SSHReverseTunnel(
+            REMOTE_HOST,
+            REMOTE_USER,
+            remote_password,
+            (FARO_SOURCE_PORT, IMU_SOURCE_PORT),
+            on_status=lambda message: self._ui_put(("status", message)),
+        )
 
         self._build_ui()
-        self.apply_settings()
-        self._start_yaw_receiver()
-        self.root.after(100, self._poll_sender_messages)
+        self._start_services()
+        self.remote_tunnel.start()
+        self.root.after(100, self._poll_updates)
 
     def _build_ui(self) -> None:
-        style = ttk.Style(self.root)
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-
-        outer = ttk.Frame(self.root, padding=12)
-        outer.pack(fill="both", expand=True)
-        controls = ttk.Frame(outer, width=310, padding=(0, 0, 14, 0))
-        controls.pack(side="left", fill="y")
-        controls.pack_propagate(False)
-
-        ttk.Label(controls, text="Tracker / IMU", font=("Segoe UI", 16, "bold")).pack(anchor="w")
-        ttk.Label(controls, text="座標單位：mm；正 Y 朝上", foreground="#53636a").pack(anchor="w", pady=(2, 12))
-
-        self._section(controls, "位置設定")
-        self._entry_row(controls, "Tracker X", self.tracker_x_var)
-        self._entry_row(controls, "Tracker Y", self.tracker_y_var)
-        self._entry_row(controls, "IMU 初始 X", self.start_imu_x_var)
-        self._entry_row(controls, "IMU 初始 Y", self.start_imu_y_var)
-        self._entry_row(controls, "比例 mm/100px", self.scale_var)
-        row = ttk.Frame(controls)
-        row.pack(fill="x", pady=(8, 12))
-        ttk.Button(row, text="套用並重設 IMU", command=self.apply_settings).pack(side="left", fill="x", expand=True)
-        ttk.Button(row, text="回到初始點", command=self.reset_imu).pack(side="left", padx=(6, 0))
-
-        self._section(controls, "TCP/IP 輸出")
-        self._entry_row(controls, "yaw_follow 主機", self.host_var)
-        self._entry_row(controls, "TCP Port", self.port_var)
-        self._entry_row(controls, "傳送頻率 Hz", self.rate_var)
-        self.connection_button = ttk.Button(controls, text="連線並開始傳送", command=self.toggle_connection)
-        self.connection_button.pack(fill="x", pady=(8, 6))
-        ttk.Label(controls, textvariable=self.status_var, wraplength=285).pack(anchor="w", pady=(0, 10))
-
-        self._section(controls, "即時量測")
-        ttk.Label(controls, textvariable=self.position_var, font=("Consolas", 10)).pack(anchor="w", pady=2)
-        ttk.Label(controls, textvariable=self.distance_var, font=("Segoe UI", 13, "bold"), foreground="#075e59").pack(anchor="w", pady=2)
-        ttk.Label(controls, textvariable=self.azimuth_var, font=("Segoe UI", 10)).pack(anchor="w", pady=2)
-        ttk.Label(controls, textvariable=self.yaw_var, font=("Segoe UI", 10, "bold"), foreground="#1d4ed8").pack(anchor="w", pady=2)
-        ttk.Separator(controls).pack(fill="x", pady=12)
-        ttk.Label(controls, text="量測記錄", font=("Segoe UI", 10, "bold")).pack(anchor="w")
-        ttk.Label(controls, text=str(LOG_PATH), wraplength=285, foreground="#53636a").pack(anchor="w", pady=(3, 8))
+        shell = ttk.Frame(self.root, padding=12)
+        shell.pack(fill="both", expand=True)
+        sidebar = ttk.Frame(shell, width=290)
+        sidebar.pack(side="left", fill="y", padx=(0, 12))
+        sidebar.pack_propagate(False)
+        ttk.Label(sidebar, text="即時 Tracker 定位", font=("Segoe UI", 17, "bold")).pack(anchor="w")
+        ttk.Label(sidebar, text="Tracker 固定為原點；位置由 FARO 官方球面量測換算。", wraplength=275).pack(anchor="w", pady=(4, 14))
+        ttk.Label(sidebar, text=f"FARO SDK publisher → TCP {FARO_SOURCE_PORT}").pack(anchor="w", pady=3)
+        ttk.Label(sidebar, text=f"Xsens reader → TCP {IMU_SOURCE_PORT}").pack(anchor="w", pady=3)
+        ttk.Label(sidebar, text=f"控制端 → {FOLLOW_HOST}:{FOLLOW_FARO_PORT}/{FOLLOW_IMU_PORT}", wraplength=275).pack(anchor="w", pady=3)
+        ttk.Label(sidebar, textvariable=self.status_var, wraplength=275).pack(anchor="w", pady=(10, 18))
+        ttk.Separator(sidebar).pack(fill="x", pady=6)
+        ttk.Label(sidebar, text="FARO 座標（Tracker 原點）", font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(8, 4))
+        ttk.Label(sidebar, textvariable=self.position_var, font=("Consolas", 11), wraplength=275).pack(anchor="w", pady=4)
+        ttk.Label(sidebar, textvariable=self.direction_var, wraplength=275).pack(anchor="w", pady=4)
         ttk.Label(
-            controls,
-            text="輸出距離、Azimuth、Zenith 球面量測的專案 JSON；不是 FARO SDK 原生封包。",
-            wraplength=285,
-            foreground="#53636a",
-        ).pack(anchor="w")
+            sidebar,
+            text="橘點：Tracker 追蹤的 Nest／SMR 反射球、IMU 與馬達共點\n藍箭頭：IMU 朝向　綠箭頭：馬達朝向（虛線為初始假設）",
+            wraplength=275,
+        ).pack(anchor="w", pady=4)
+        ttk.Separator(sidebar).pack(fill="x", pady=12)
+        toolbar = ttk.Frame(sidebar)
+        toolbar.pack(fill="x")
+        ttk.Button(toolbar, text="−", width=3, command=lambda: self.zoom_view(ZOOM_FACTOR)).pack(side="left")
+        ttk.Button(toolbar, text="+", width=3, command=lambda: self.zoom_view(1 / ZOOM_FACTOR)).pack(side="left", padx=4)
+        ttk.Button(toolbar, text="適合畫面", command=self.fit_view).pack(side="left", padx=4)
+        ttk.Label(sidebar, text="mm / 100 px").pack(anchor="w", pady=(14, 3))
+        scale_row = ttk.Frame(sidebar)
+        scale_row.pack(fill="x")
+        ttk.Entry(scale_row, textvariable=self.scale_var, width=12).pack(side="left")
+        ttk.Button(scale_row, text="套用", command=self.apply_view_scale).pack(side="left", padx=4)
+        ttk.Label(sidebar, textvariable=self.view_range_var).pack(anchor="w", pady=8)
 
-        view = ttk.Frame(outer)
-        view.pack(side="left", fill="both", expand=True)
-        self.canvas = tk.Canvas(view, background="#f4f7f6", highlightthickness=1, highlightbackground="#ccd6d4")
-        self.canvas.pack(fill="both", expand=True)
+        self.canvas = tk.Canvas(shell, background="#f4f7f6", highlightthickness=1, highlightbackground="#ccd6d4")
+        self.canvas.pack(side="left", fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda _event: self.redraw())
-        self.canvas.bind("<ButtonPress-1>", self._begin_drag)
-        self.canvas.bind("<B1-Motion>", self._drag_imu)
-        self.canvas.bind("<ButtonRelease-1>", self._end_drag)
+        self.canvas.bind("<MouseWheel>", self._zoom_wheel)
+        self.canvas.bind("<Button-4>", self._zoom_wheel)
+        self.canvas.bind("<Button-5>", self._zoom_wheel)
 
-    def _start_yaw_receiver(self) -> None:
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            listener.bind((YAW_TELEMETRY_HOST, YAW_TELEMETRY_PORT))
-            listener.listen(1)
-            listener.settimeout(0.25)
-        except OSError as error:
-            listener.close()
-            self.yaw_var.set(f"IMU 方向：無法監聽 {YAW_TELEMETRY_PORT} ({error})")
-            return
+    def _start_services(self) -> None:
+        for name, host, port in (
+            ("faro", FARO_SOURCE_BIND, FARO_SOURCE_PORT),
+            ("imu", IMU_SOURCE_BIND, IMU_SOURCE_PORT),
+        ):
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind((host, port))
+            listener.listen(2)
+            listener.settimeout(0.5)
+            self.listeners.append(listener)
+            thread = threading.Thread(target=self._source_loop, args=(name, listener), daemon=True)
+            thread.start()
+            self.threads.append(thread)
+            sender = threading.Thread(target=self._forward_loop, args=(name,), daemon=True)
+            sender.start()
+            self.threads.append(sender)
 
-        self.yaw_server_socket = listener
-        self.yaw_receiver_thread = threading.Thread(
-            target=self._yaw_receiver_loop,
-            name="tracker-yaw-receiver",
-            daemon=True,
-        )
-        self.yaw_receiver_thread.start()
+        self.yaw_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.yaw_listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.yaw_listener.bind((YAW_TELEMETRY_BIND, YAW_TELEMETRY_PORT))
+        self.yaw_listener.listen(1)
+        self.yaw_listener.settimeout(0.5)
+        yaw_thread = threading.Thread(target=self._yaw_loop, daemon=True)
+        yaw_thread.start()
+        self.threads.append(yaw_thread)
 
-    def _yaw_receiver_loop(self) -> None:
-        listener = self.yaw_server_socket
-        if listener is None:
-            return
-        while not self.yaw_server_stop.is_set():
+    def _source_loop(self, name: str, listener: socket.socket) -> None:
+        while not self.stop_event.is_set():
             try:
-                connection, _address = listener.accept()
+                client, address = listener.accept()
             except socket.timeout:
                 continue
             except OSError:
                 break
-
-            with connection:
-                connection.settimeout(0.25)
+            self._ui_put(("status", f"{name.upper()} connected: {address[0]}:{address[1]}"))
+            with client:
+                client.settimeout(0.5)
                 buffer = bytearray()
-                while not self.yaw_server_stop.is_set():
+                while not self.stop_event.is_set():
                     try:
-                        data = connection.recv(4096)
+                        chunk = client.recv(16384)
                     except socket.timeout:
                         continue
                     except OSError:
                         break
-                    if not data:
+                    if not chunk:
                         break
-                    buffer.extend(data)
-                    if len(buffer) > 65536:
-                        buffer.clear()
-                        continue
+                    buffer.extend(chunk)
+                    if len(buffer) > MAX_LINE_BYTES and b"\n" not in buffer:
+                        break
                     while b"\n" in buffer:
                         line, _, remainder = buffer.partition(b"\n")
                         buffer[:] = remainder
-                        sample = parse_yaw_telemetry_line(line)
-                        if sample is None:
+                        if len(line) > MAX_LINE_BYTES:
+                            continue
+                        if name == "faro":
+                            sample = parse_faro_sdk_line(line)
+                            if sample is None:
+                                continue
+                            x_mm, y_mm, z_mm = faro_xyz_mm(sample)
+                            with self.latest_lock:
+                                self.xyz_mm = (x_mm, y_mm, z_mm)
+                                self.azimuth_deg = math.degrees(float(sample["azimuth_rad"]))
+                                self.zenith_deg = math.degrees(float(sample["zenith_rad"]))
+                                self.distance_m = float(sample["distance_m"])
+                            self._queue_latest("faro", encode_faro_for_controller(sample))
+                            self._ui_put(("faro", (x_mm, y_mm, z_mm, self.azimuth_deg, self.zenith_deg, self.distance_m)))
+                        else:
+                            parsed = parse_imu_sample(line)
+                            if parsed is None:
+                                continue
+                            packet, yaw = parsed
+                            with self.latest_lock:
+                                self.imu_yaw_deg = yaw
+                            encoded = json.dumps(packet, allow_nan=False, separators=(",", ":")).encode() + b"\n"
+                            self._queue_latest("imu", encoded)
+                            self._ui_put(("imu", yaw))
+            self._ui_put(("status", f"{name.upper()} source disconnected; reconnecting automatically"))
+
+    def _queue_latest(self, name: str, payload: bytes) -> None:
+        channel = self.forward_queues[name]
+        try:
+            channel.put_nowait(payload)
+        except queue.Full:
+            try:
+                channel.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                channel.put_nowait(payload)
+            except queue.Full:
+                pass
+
+    def _forward_loop(self, name: str) -> None:
+        port = FOLLOW_FARO_PORT if name == "faro" else FOLLOW_IMU_PORT
+        client = None
+        channel = self.forward_queues[name]
+        while not self.stop_event.is_set():
+            if client is None:
+                try:
+                    client = socket.create_connection((FOLLOW_HOST, port), timeout=CONNECT_TIMEOUT_S)
+                    client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    self._ui_put(("status", f"{name.upper()} forwarded to controller {FOLLOW_HOST}:{port}"))
+                except OSError:
+                    self.stop_event.wait(RECONNECT_DELAY_S)
+                    continue
+            try:
+                payload = channel.get(timeout=0.2)
+                client.sendall(payload)
+            except queue.Empty:
+                continue
+            except OSError:
+                client.close()
+                client = None
+        if client is not None:
+            client.close()
+
+    def _yaw_loop(self) -> None:
+        listener = self.yaw_listener
+        if listener is None:
+            return
+        while not self.stop_event.is_set():
+            try:
+                client, _ = listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with client:
+                client.settimeout(0.5)
+                buffer = bytearray()
+                while not self.stop_event.is_set():
+                    try:
+                        chunk = client.recv(4096)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buffer.extend(chunk)
+                    if len(buffer) > MAX_LINE_BYTES and b"\n" not in buffer:
+                        break
+                    while b"\n" in buffer:
+                        line, _, rest = buffer.partition(b"\n")
+                        buffer[:] = rest
+                        if len(line) > MAX_LINE_BYTES:
                             continue
                         try:
-                            self.yaw_messages.put_nowait(sample)
-                        except queue.Full:
-                            try:
-                                self.yaw_messages.get_nowait()
-                            except queue.Empty:
-                                pass
-                            try:
-                                self.yaw_messages.put_nowait(sample)
-                            except queue.Full:
-                                pass
+                            packet = json.loads(line.decode("utf-8"))
+                            if not isinstance(packet, dict):
+                                continue
+                            if packet.get("type") != "imu_yaw":
+                                continue
+                            motor = packet.get("motor_heading_deg")
+                            yaw = float(packet["yaw_deg"])
+                            motor = None if motor is None else float(motor)
+                            if not math.isfinite(yaw) or (motor is not None and not math.isfinite(motor)):
+                                continue
+                            self._ui_put(("telemetry", (yaw, motor, packet.get("motor_heading_source", "encoder"))))
+                        except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError, OverflowError):
+                            continue
 
-    @staticmethod
-    def _section(parent: ttk.Frame, title: str) -> None:
-        ttk.Label(parent, text=title, font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(10, 4))
-
-    @staticmethod
-    def _entry_row(parent: ttk.Frame, label: str, variable: tk.StringVar) -> None:
-        row = ttk.Frame(parent)
-        row.pack(fill="x", pady=2)
-        ttk.Label(row, text=label, width=17).pack(side="left")
-        ttk.Entry(row, textvariable=variable, width=13).pack(side="right", fill="x", expand=True)
-
-    def apply_settings(self) -> None:
+    def _ui_put(self, item: tuple[str, object]) -> None:
         try:
-            tracker = (float(self.tracker_x_var.get()), float(self.tracker_y_var.get()))
-            imu = (float(self.start_imu_x_var.get()), float(self.start_imu_y_var.get()))
-            scale = float(self.scale_var.get())
-            if not all(math.isfinite(value) for value in (*tracker, *imu, scale)) or scale <= 0:
-                raise ValueError
-        except ValueError:
-            messagebox.showerror("輸入錯誤", "座標必須是有限數值，比例必須大於 0。")
+            self.ui_queue.put_nowait(item)
+        except queue.Full:
+            try:
+                self.ui_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.ui_queue.put_nowait(item)
+            except queue.Full:
+                pass
+
+    def _poll_updates(self) -> None:
+        changed = False
+        while True:
+            try:
+                kind, value = self.ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            if kind == "status":
+                self.status_var.set(str(value))
+            elif kind == "faro":
+                x, y, z, azimuth, zenith, distance = value
+                self.position_var.set(f"X {x/1000:+.3f} m  Y {y/1000:+.3f} m  Z {z/1000:+.3f} m\nD {distance:.3f} m  Az {azimuth:+.3f}°  Ze {zenith:.3f}°")
+                changed = True
+            elif kind == "imu":
+                self.imu_yaw_deg = float(value)
+                if self.motor_heading_received_at is None or time.monotonic() - self.motor_heading_received_at >= 0.5:
+                    self.direction_var.set(
+                        f"Xsens yaw {self.imu_yaw_deg:+.2f}°  |  馬達方向 {self.imu_yaw_deg:+.2f}°（初始同向假設）"
+                    )
+                changed = True
+            elif kind == "telemetry":
+                yaw, motor, source = value
+                self.imu_yaw_deg = yaw
+                self.motor_heading_deg = motor
+                self.motor_heading_source = source
+                self.motor_heading_received_at = time.monotonic()
+                if motor is None:
+                    self.direction_var.set(f"Xsens yaw {yaw:+.2f}°  |  馬達方向 {yaw:+.2f}°（初始同向假設）")
+                else:
+                    qualifier = "回授" if source == "encoder" else "估算"
+                    self.direction_var.set(f"Xsens yaw {yaw:+.2f}°  |  馬達方向 {motor:+.2f}°（{qualifier}）")
+                changed = True
+        if changed:
+            self.redraw()
+        self.root.after(100, self._poll_updates)
+
+    def redraw(self) -> None:
+        canvas = getattr(self, "canvas", None)
+        if canvas is None:
             return
+        canvas.delete("all")
+        width, height = max(canvas.winfo_width(), 1), max(canvas.winfo_height(), 1)
+        cx, cy = width / 2, height / 2
+        pixels_per_mm = 100.0 / self.view_scale
+        self.view_range_var.set(f"X ±{width*self.view_scale/200:.3g} mm | Y ±{height*self.view_scale/200:.3g} mm")
+        step = self._grid_step(self.view_scale)
+        grid_px = step * pixels_per_mm
+        if grid_px > 0:
+            for i in range(-int(width/grid_px)-2, int(width/grid_px)+3):
+                x = cx + i * grid_px
+                canvas.create_line(x, 0, x, height, fill="#dce5e3")
+            for i in range(-int(height/grid_px)-2, int(height/grid_px)+3):
+                y = cy + i * grid_px
+                canvas.create_line(0, y, width, y, fill="#dce5e3")
+        canvas.create_line(0, cy, width, cy, fill="#657579", width=2)
+        canvas.create_line(cx, 0, cx, height, fill="#657579", width=2)
+        canvas.create_text(12, 12, anchor="nw", text="FARO XY（Tracker 為原點）", fill="#243438", font=("Segoe UI", 11, "bold"))
+        canvas.create_oval(cx-10, cy-10, cx+10, cy+10, fill="#0f766e", outline="white", width=2)
+        canvas.create_text(cx+14, cy+12, anchor="nw", text="Tracker (0, 0)", fill="#075e59")
+        with self.latest_lock:
+            position = self.xyz_mm
+        if position is None:
+            canvas.create_text(cx, cy-32, text="等待有效 FARO 資料", fill="#53636a")
+            return
+        x_mm, y_mm, _z = position
+        px, py = cx + x_mm*pixels_per_mm, cy - y_mm*pixels_per_mm
+        canvas.create_line(cx, cy, px, py, fill="#497680", width=2)
+        canvas.create_oval(px-11, py-11, px+11, py+11, fill="#d97706", outline="white", width=2)
+        if self.imu_yaw_deg is not None:
+            self._draw_arrow(canvas, px, py, self.imu_yaw_deg, 46, "#1d4ed8")
+        telemetry_fresh = (
+            self.motor_heading_deg is not None
+            and self.motor_heading_received_at is not None
+            and time.monotonic() - self.motor_heading_received_at < 0.5
+        )
+        motor_heading = self.motor_heading_deg if telemetry_fresh else self.imu_yaw_deg
+        if motor_heading is not None:
+            self._draw_arrow(
+                canvas,
+                px,
+                py,
+                motor_heading,
+                62,
+                "#15803d",
+                dashed=not telemetry_fresh,
+            )
+        canvas.create_text(
+            px + 15,
+            py - 15,
+            anchor="sw",
+            text="Nest / SMR球 / IMU / 馬達（共點）",
+            fill="#7c3f08",
+            font=("Segoe UI", 10, "bold"),
+        )
 
-        with self.position_lock:
-            self.tracker_position = tracker
-            self.initial_imu_position = imu
-            self.imu_position = imu
-        self.redraw()
-
-    def reset_imu(self) -> None:
-        with self.position_lock:
-            self.imu_position = self.initial_imu_position
-        self.redraw()
-
-    def _snapshot(self) -> tuple[tuple[float, float], tuple[float, float]]:
-        with self.position_lock:
-            return self.tracker_position, self.imu_position
-
-    def _mm_per_100px(self) -> float:
-        try:
-            value = float(self.scale_var.get())
-            return value if math.isfinite(value) and value > 0 else 100.0
-        except ValueError:
-            return 100.0
+    @staticmethod
+    def _draw_arrow(
+        canvas: tk.Canvas,
+        x: float,
+        y: float,
+        angle_deg: float,
+        length: float,
+        color: str,
+        dashed: bool = False,
+    ) -> None:
+        radians = math.radians(angle_deg)
+        canvas.create_line(
+            x,
+            y,
+            x + length * math.cos(radians),
+            y - length * math.sin(radians),
+            fill=color,
+            width=3,
+            arrow=tk.LAST,
+            dash=(5, 3) if dashed else (),
+        )
 
     @staticmethod
     def _grid_step(scale: float) -> float:
-        candidates = (10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000)
-        pixels = [step * 100.0 / scale for step in candidates]
-        eligible = [(abs(pixel - 80.0), step) for pixel, step in zip(pixels, candidates) if 45 <= pixel <= 130]
-        return float(min(eligible)[1] if eligible else candidates[-1])
+        target = scale * 0.8
+        decade = 10.0 ** math.floor(math.log10(target))
+        return min((decade * value for value in (1, 2, 5, 10)), key=lambda item: abs(item-target))
 
-    def redraw(self) -> None:
-        if not hasattr(self, "canvas"):
-            return
-        canvas = self.canvas
-        width = max(canvas.winfo_width(), 1)
-        height = max(canvas.winfo_height(), 1)
-        center_x, center_y = width / 2.0, height / 2.0
-        self.canvas_origin = (center_x, center_y)
-        tracker, imu = self._snapshot()
-        scale = self._mm_per_100px()
-        pixels_per_mm = 100.0 / scale
-        imu_x = center_x + (imu[0] - tracker[0]) * pixels_per_mm
-        imu_y = center_y - (imu[1] - tracker[1]) * pixels_per_mm
-        self.imu_canvas_point = (imu_x, imu_y)
-
-        canvas.delete("all")
-        grid_step = self._grid_step(scale)
-        grid_pixels = grid_step * pixels_per_mm
-        if grid_pixels > 0:
-            count_x = int(width / grid_pixels) + 2
-            count_y = int(height / grid_pixels) + 2
-            for index in range(-count_x, count_x + 1):
-                x = center_x + index * grid_pixels
-                canvas.create_line(x, 0, x, height, fill="#dce5e3", width=1)
-            for index in range(-count_y, count_y + 1):
-                y = center_y + index * grid_pixels
-                canvas.create_line(0, y, width, y, fill="#dce5e3", width=1)
-
-        canvas.create_line(0, center_y, width, center_y, fill="#657579", width=2)
-        canvas.create_line(center_x, 0, center_x, height, fill="#657579", width=2)
-        canvas.create_text(12, 12, anchor="nw", text="XY 平面（以 Tracker 為相對座標原點）", fill="#243438", font=("Segoe UI", 11, "bold"))
-        canvas.create_text(width - 12, 12, anchor="ne", text=f"比例 {scale:g} mm / 100 px", fill="#53636a", font=("Segoe UI", 9))
-
-        for index in range(-count_x, count_x + 1):
-            x = center_x + index * grid_pixels
-            if 0 <= x <= width and index:
-                canvas.create_text(x + 3, center_y + 3, anchor="nw", text=f"{index * grid_step:g}", fill="#879496", font=("Segoe UI", 8))
-        for index in range(-count_y, count_y + 1):
-            y = center_y - index * grid_pixels
-            if 0 <= y <= height and index:
-                canvas.create_text(center_x + 4, y + 2, anchor="nw", text=f"{index * grid_step:g}", fill="#879496", font=("Segoe UI", 8))
-
-        canvas.create_line(center_x, center_y, imu_x, imu_y, fill="#497680", width=2)
-        canvas.create_oval(center_x - 11, center_y - 11, center_x + 11, center_y + 11, fill="#0f766e", outline="white", width=2)
-        canvas.create_line(center_x - 17, center_y, center_x + 17, center_y, fill="#0f766e", width=2)
-        canvas.create_line(center_x, center_y - 17, center_x, center_y + 17, fill="#0f766e", width=2)
-        canvas.create_text(center_x + 15, center_y + 13, anchor="nw", text=f"Tracker ({tracker[0]:g}, {tracker[1]:g})", fill="#075e59", font=("Segoe UI", 9, "bold"))
-
-        imu_color = "#b42318" if math.hypot(imu[0] - tracker[0], imu[1] - tracker[1]) < 1.0 else "#d97706"
-        canvas.create_oval(imu_x - 13, imu_y - 13, imu_x + 13, imu_y + 13, fill=imu_color, outline="white", width=2)
-        if self.imu_yaw_deg is None:
-            marker_label = "IMU (拖曳)"
-        else:
-            radians = math.radians(self.imu_yaw_deg)
-            arrow_start = (imu_x + 11 * math.cos(radians), imu_y - 11 * math.sin(radians))
-            arrow_end = heading_arrow_endpoint(imu_x, imu_y, self.imu_yaw_deg, 48.0)
-            canvas.create_line(
-                *arrow_start, *arrow_end, fill="#1d4ed8", width=3,
-                arrow=tk.LAST, arrowshape=(12, 14, 5),
-            )
-            marker_label = f"IMU {self.imu_yaw_deg:+.1f}°"
-        motor_heading_fresh = (
-            self.motor_heading_deg is not None
-            and self.motor_heading_received_at is not None
-            and time.monotonic() - self.motor_heading_received_at <= 0.5
-        )
-        if motor_heading_fresh:
-            motor_start_angle = math.radians(self.motor_heading_deg)
-            motor_start = (
-                imu_x + 11 * math.cos(motor_start_angle),
-                imu_y - 11 * math.sin(motor_start_angle),
-            )
-            motor_end = heading_arrow_endpoint(imu_x, imu_y, self.motor_heading_deg, 64.0)
-            canvas.create_line(
-                *motor_start, *motor_end, fill="#15803d", width=3,
-                arrow=tk.LAST, arrowshape=(12, 14, 5),
-            )
-            source_label = "編碼器推算" if self.motor_heading_source == "encoder" else "估算"
-            marker_label += f" / 馬達 {self.motor_heading_deg:+.1f}° ({source_label})"
-        elif self.motor_heading_deg is not None:
-            marker_label += " / 馬達方向過期"
-        else:
-            marker_label += " / 馬達方向待回讀"
-        canvas.create_text(imu_x + 16, imu_y - 18, anchor="nw", text=marker_label, fill="#7c3f08", font=("Segoe UI", 10, "bold"))
-
-        measurement = make_measurement(*tracker, *imu)
-        midpoint = ((center_x + imu_x) / 2.0, (center_y + imu_y) / 2.0)
-        canvas.create_text(midpoint[0] + 5, midpoint[1] - 16, anchor="sw", text=format_distance_m(measurement["distance_mm"]), fill="#243438", font=("Segoe UI", 10, "bold"))
-        self.position_var.set(f"相對 X/Y  {measurement['x_mm']:+.1f}, {measurement['y_mm']:+.1f} mm")
-        self.distance_var.set(f"距離  {format_distance_m(measurement['distance_mm'])}")
-        azimuth = measurement["azimuth_deg"]
-        self.azimuth_var.set("方位  未定義（兩點重合）" if azimuth is None else f"方位  {azimuth:+.3f}°（+X 逆時針）")
-        if self.imu_yaw_deg is not None:
-            motor_heading_fresh = (
-                self.motor_heading_deg is not None
-                and self.motor_heading_received_at is not None
-                and time.monotonic() - self.motor_heading_received_at <= 0.5
-            )
-            motor_text = (
-                "方向過期"
-                if self.motor_heading_deg is not None and not motor_heading_fresh
-                else "等待回讀"
-                if self.motor_heading_deg is None
-                else f"{self.motor_heading_deg:+.2f}° ({'編碼器推算' if self.motor_heading_source == 'encoder' else '估算'})"
-            )
-            self.yaw_var.set(
-                f"IMU 方向  {self.imu_yaw_deg:+.2f}°（藍）  |  馬達世界方向  {motor_text}（綠）"
-            )
-
-    def _begin_drag(self, event: tk.Event) -> None:
-        x, y = self.imu_canvas_point
-        if math.hypot(event.x - x, event.y - y) <= 24:
-            self.dragging_imu = True
-            self.canvas.grab_set()
-
-    def _drag_imu(self, event: tk.Event) -> None:
-        if not self.dragging_imu:
-            return
-        width = max(self.canvas.winfo_width(), 1)
-        height = max(self.canvas.winfo_height(), 1)
-        px = min(max(event.x, 14), width - 14)
-        py = min(max(event.y, 14), height - 14)
-        center_x, center_y = self.canvas_origin
-        scale = self._mm_per_100px()
-        tracker, _ = self._snapshot()
-        position = (
-            tracker[0] + (px - center_x) * scale / 100.0,
-            tracker[1] - (py - center_y) * scale / 100.0,
-        )
-        with self.position_lock:
-            self.imu_position = position
+    def zoom_view(self, factor: float) -> None:
+        self.view_scale = min(MAX_VIEW_SCALE, max(MIN_VIEW_SCALE, self.view_scale * factor))
+        self.scale_var.set(f"{self.view_scale:.6g}")
         self.redraw()
 
-    def _end_drag(self, _event: tk.Event) -> None:
-        if self.dragging_imu:
-            self.dragging_imu = False
-            try:
-                self.canvas.grab_release()
-            except tk.TclError:
-                pass
-
-    def toggle_connection(self) -> None:
-        """建立或中斷 Tracker 資料 TCP 連線；傳送工作交給背景執行緒。"""
-        with self.connection_lock:
-            existing = self.client_socket
-        if existing is not None:
-            self.disconnect()
+    def fit_view(self) -> None:
+        with self.latest_lock:
+            position = self.xyz_mm
+        if position is None:
             return
+        width, height = max(self.canvas.winfo_width(), 1), max(self.canvas.winfo_height(), 1)
+        self.view_scale = max(MIN_VIEW_SCALE, max(abs(position[0])/(width/2-50), abs(position[1])/(height/2-50))*100)
+        self.scale_var.set(f"{self.view_scale:.6g}")
+        self.redraw()
 
+    def apply_view_scale(self) -> None:
         try:
-            host = self.host_var.get().strip()
-            port = int(self.port_var.get())
-            rate = float(self.rate_var.get())
-            if not host or not 1 <= port <= 65535 or not math.isfinite(rate) or not 1 <= rate <= 100:
+            value = float(self.scale_var.get())
+            if not math.isfinite(value) or value <= 0:
                 raise ValueError
-            client = socket.create_connection((host, port), timeout=1.5)
-            client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        except (OSError, ValueError):
-            messagebox.showerror("TCP 連線失敗", "請確認主機、Port，以及 faro_yaw_follow.py 是否已啟動並監聽 TCP 5010。")
-            return
+            self.view_scale = min(MAX_VIEW_SCALE, max(MIN_VIEW_SCALE, value))
+        except ValueError:
+            self.scale_var.set(f"{self.view_scale:g}")
+        self.redraw()
 
-        self.stop_event.clear()
-        with self.connection_lock:
-            self.client_socket = client
-        self.connection_button.configure(text="中斷連線")
-        self.status_var.set(f"已連線 {host}:{port}，以 {rate:g} Hz 傳送並記錄 CSV")
-        self.sender_thread = threading.Thread(
-            target=self._sender_loop,
-            args=(client, rate),
-            name="tracker-tcp-sender",
-            daemon=True,
-        )
-        self.sender_thread.start()
-
-    def _sender_loop(self, client: socket.socket, rate_hz: float) -> None:
-        """依指定頻率擷取目前座標、傳送量測值，同步追加 CSV 紀錄。"""
-        try:
-            LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-            new_log = not LOG_PATH.exists() or LOG_PATH.stat().st_size == 0
-            with LOG_PATH.open("a", newline="", encoding="utf-8") as log_file:
-                writer = csv.DictWriter(log_file, fieldnames=LOG_FIELDS)
-                if new_log:
-                    writer.writeheader()
-                    log_file.flush()
-                while not self.stop_event.wait(1.0 / rate_hz):
-                    tracker, imu = self._snapshot()
-                    measurement = make_measurement(*tracker, *imu)
-                    client.sendall(encode_measurement_line(measurement))
-                    writer.writerow({
-                        "timestamp_ns": measurement["timestamp_ns"],
-                        "tracker_x_mm": tracker[0],
-                        "tracker_y_mm": tracker[1],
-                        "imu_x_mm": imu[0],
-                        "imu_y_mm": imu[1],
-                        **{key: measurement[key] for key in (
-                            "x_mm", "y_mm", "distance_mm", "azimuth_deg", "zenith_deg", "valid"
-                        )},
-                    })
-                    log_file.flush()
-                    self.ui_messages.put(("sent", f"傳送中：距離 {format_distance_m(measurement['distance_mm'])}"))
-        except (OSError, ValueError) as error:
-            if not self.stop_event.is_set():
-                self.ui_messages.put(("error", f"TCP 傳輸中斷：{error}"))
-        finally:
-            try:
-                client.close()
-            except OSError:
-                pass
-            with self.connection_lock:
-                if self.client_socket is client:
-                    self.client_socket = None
-            if not self.stop_event.is_set():
-                self.ui_messages.put(("disconnected", "連線已中斷；可重新連線"))
-
-    def disconnect(self) -> None:
-        self.stop_event.set()
-        with self.connection_lock:
-            client, self.client_socket = self.client_socket, None
-        if client is not None:
-            try:
-                client.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                client.close()
-            except OSError:
-                pass
-        self.connection_button.configure(text="連線並開始傳送")
-        self.status_var.set("已中斷連線")
-
-    def _poll_sender_messages(self) -> None:
-        now = time.monotonic()
-        motor_heading_was_fresh = (
-            self.motor_heading_deg is not None
-            and self.motor_heading_received_at is not None
-            and now - self.motor_heading_received_at <= 0.5
-        )
-        yaw_changed = False
-        while True:
-            try:
-                sample = self.yaw_messages.get_nowait()
-                self.imu_yaw_deg = float(sample["yaw_deg"])
-                motor_heading = sample.get("motor_heading_deg")
-                self.motor_heading_deg = (
-                    float(motor_heading) if isinstance(motor_heading, (float, int)) else None
-                )
-                self.motor_heading_source = str(sample.get("motor_heading_source", "encoder"))
-                try:
-                    self.motor_heading_received_at = float(sample["local_monotonic_s"])
-                except (KeyError, TypeError, ValueError):
-                    self.motor_heading_received_at = now
-                yaw_changed = True
-            except queue.Empty:
-                break
-        while True:
-            try:
-                kind, message = self.ui_messages.get_nowait()
-            except queue.Empty:
-                break
-            self.status_var.set(message)
-            if kind in ("error", "disconnected"):
-                self.connection_button.configure(text="連線並開始傳送")
-        motor_heading_is_fresh = (
-            self.motor_heading_deg is not None
-            and self.motor_heading_received_at is not None
-            and time.monotonic() - self.motor_heading_received_at <= 0.5
-        )
-        if yaw_changed or motor_heading_was_fresh != motor_heading_is_fresh:
-            self.redraw()
-        self.root.after(100, self._poll_sender_messages)
+    def _zoom_wheel(self, event: tk.Event) -> str:
+        delta, number = getattr(event, "delta", 0), getattr(event, "num", None)
+        if delta > 0 or number == 4:
+            self.zoom_view(1/ZOOM_FACTOR)
+        elif delta < 0 or number == 5:
+            self.zoom_view(ZOOM_FACTOR)
+        return "break"
 
     def close(self) -> None:
-        self.yaw_server_stop.set()
-        if self.yaw_server_socket is not None:
-            self.yaw_server_socket.close()
-        if self.yaw_receiver_thread is not None:
-            self.yaw_receiver_thread.join(timeout=0.5)
-        self.disconnect()
+        self.stop_event.set()
+        self.remote_tunnel.stop()
+        for listener in (*self.listeners, self.yaw_listener):
+            if listener is not None:
+                try:
+                    listener.close()
+                except OSError:
+                    pass
         self.root.destroy()
 
 
 def main() -> None:
+    password = os.environ.get("IMU_SSH_PASSWORD") or getpass.getpass(
+        f"SSH password for {REMOTE_USER}@{REMOTE_HOST}: "
+    )
     root = tk.Tk()
-    TrackerSimulator(root)
+    TrackerSimulator(root, password)
     root.mainloop()
 
 

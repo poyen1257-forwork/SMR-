@@ -139,7 +139,7 @@ def run_command(port: WifiMotorPort, command: str,
             if before is None:
                 raise RuntimeError("Cannot read position; no motion command sent")
             motion_attempted = True
-            if send_position_step(port, angle, speed, 1, 0) is not True:
+            if send_position_step(port, before + angle, speed, 1, 0) is not True:
                 raise RuntimeError("CAN acceptance is unconfirmed; do not retry this angle")
             position_tolerance = min(0.5, max(0.005, abs(angle) * 0.1))
             deadline = time.monotonic() + max(1.5, abs(angle) / speed + 3.0)

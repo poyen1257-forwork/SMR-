@@ -1,10 +1,11 @@
-"""Operate the remote MTi reader and local yaw-to-motor bridge together."""
+"""Operate the remote MTi reader and local inertial position controller."""
 
 from __future__ import annotations
 
 import argparse
 import base64
 import getpass
+import math
 import os
 import signal
 import subprocess
@@ -27,6 +28,9 @@ class YawMotorSystem:
         self.bridge: subprocess.Popen[str] | None = None
         self.bridge_log: object | None = None
         self.bridge_log_thread: threading.Thread | None = None
+        self.reader_ready = False
+        self.active_mode: str | None = None
+        self.active_motors: tuple[str, ...] = ()
 
     def remote_powershell(self, script: str) -> str:
         encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
@@ -65,6 +69,7 @@ Write-Output ('STOPPED_READERS=' + @($readers).Count)
         for line in output.splitlines():
             if line.startswith("STOPPED_READERS="):
                 print(f"Remote IMU reader stopped: {line.split('=', 1)[1]} process(es).")
+        self.reader_ready = False
 
     def start_remote_reader(self) -> bool:
         self.stop_remote_reader()
@@ -100,6 +105,7 @@ if ($listener) {{ Write-Output 'TCP=LISTENING' }}
             )
             if "TCP=LISTENING" in status:
                 print(f"Remote IMU reader is listening on TCP {self.args.sensor_port}.")
+                self.reader_ready = True
                 return True
 
         print("Remote reader did not open its TCP port.")
@@ -123,34 +129,46 @@ if ($listener) {{ Write-Output 'TCP=LISTENING' }}
             self.bridge_log.close()
             self.bridge_log = None
 
-    def start_bridge(self) -> bool:
+    def start_local_mode(self, mode: str, origin_distance_mm: float | None = None) -> bool:
         if self.bridge is not None and self.bridge.poll() is None:
-            print("Local yaw bridge is already running.")
-            return True
+            if mode == self.active_mode:
+                print(f"Mode {mode} is already running.")
+                return True
+            self.stop_bridge()
+        elif self.bridge is not None:
+            self.bridge = None
+            self.active_mode = None
+            self.active_motors = ()
+            self.close_bridge_log()
+
+        if not self.reader_ready and not self.start_remote_reader():
+            return False
 
         Path("logs").mkdir(exist_ok=True)
-        self.bridge_log = Path("logs/xsens2esp32.log").open(
+        self.bridge_log = Path("logs/esp32_motor_control.log").open(
             "w", encoding="utf-8", buffering=1
         )
         command = [
             sys.executable,
             "-u",
-            "python/xsens2esp32.py",
-            "--sensor-ip",
+            "python/esp32_motor_control.py",
+            "--mode",
+            mode,
+            "--imu-ip",
             self.args.remote_host,
-            "--sensor-port",
+            "--imu-port",
             str(self.args.sensor_port),
-            "--esp-port",
+            "--port",
             self.args.esp_port,
-            "--deadband",
-            str(self.args.deadband),
-            "--max-speed",
-            str(self.args.max_speed),
-            "--latency-sample-every",
-            str(self.args.latency_sample_every),
+            "--command-period",
+            str(self.args.command_period),
+            "--follow-speed-dps",
+            str(self.args.follow_speed_dps),
         ]
-        if self.args.arm:
-            command.append("--arm")
+        if mode == "origin":
+            command.extend(["--origin-distance-mm", str(origin_distance_mm)])
+        if self.args.arm and mode != "display":
+            command.extend(["--arm", "--max-angle-step", str(self.args.max_angle_step)])
 
         flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         self.bridge = subprocess.Popen(
@@ -165,23 +183,35 @@ if ($listener) {{ Write-Output 'TCP=LISTENING' }}
         )
         self.bridge_log_thread = threading.Thread(
             target=self.forward_bridge_output,
-            name="yaw-motor-bridge-log",
+            name="imu-position-motor-log",
             daemon=True,
         )
         self.bridge_log_thread.start()
+        self.active_mode = mode
+        self.active_motors = {
+            "display": (),
+            "yaw": ("m1",),
+            "pitch": ("m2",),
+            "all": ("m1", "m2"),
+            "origin": ("m1",),
+        }[mode]
         time.sleep(1)
         if self.bridge.poll() is not None:
-            print("Local yaw bridge exited. Read logs/xsens2esp32.log")
+            print("Local mode exited. Read logs/esp32_motor_control.log")
             self.close_bridge_log()
             self.bridge = None
+            self.active_mode = None
+            self.active_motors = ()
             return False
 
-        mode = "ARMED" if self.args.arm else "DRY RUN"
-        print(f"Local yaw bridge started ({mode}).")
-        print("Bridge log: logs/xsens2esp32.log")
+        state = "ARMED" if self.args.arm and mode != "display" else "DRY RUN/DISPLAY"
+        print(f"Local mode {mode} started ({state}).")
+        print("Controller log: logs/esp32_motor_control.log")
         return True
 
-    def send_stop_to_esp(self) -> None:
+    def send_stop_to_esp(self, motors: tuple[str, ...]) -> None:
+        if not motors:
+            return
         try:
             import serial
 
@@ -193,7 +223,8 @@ if ($listener) {{ Write-Output 'TCP=LISTENING' }}
             port.dtr = False
             port.rts = False
             port.open()
-            port.write(b"s\n")
+            for motor in motors:
+                port.write(f"{motor} s\n".encode("ascii"))
             port.flush()
             port.close()
         except Exception as error:
@@ -203,25 +234,29 @@ if ($listener) {{ Write-Output 'TCP=LISTENING' }}
         if self.bridge is None:
             return
         if self.bridge.poll() is None:
-            print("Stopping local yaw bridge and requesting motor stop...")
+            print(f"Stopping local mode {self.active_mode}...")
+            forced = False
             try:
                 self.bridge.send_signal(signal.CTRL_BREAK_EVENT)
                 self.bridge.wait(timeout=4)
             except subprocess.TimeoutExpired:
+                forced = True
                 self.bridge.terminate()
                 try:
                     self.bridge.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     self.bridge.kill()
                     self.bridge.wait(timeout=2)
+            if forced and self.args.arm:
+                self.send_stop_to_esp(self.active_motors)
         self.bridge = None
-        self.send_stop_to_esp()
+        self.active_mode = None
+        self.active_motors = ()
         self.close_bridge_log()
 
     def start(self) -> None:
         try:
-            if self.start_remote_reader():
-                self.start_bridge()
+            self.start_local_mode("display")
         except (OSError, paramiko.SSHException) as error:
             print(
                 f"Cannot reach remote IMU computer {self.args.remote_host}: {error}. "
@@ -237,8 +272,8 @@ if ($listener) {{ Write-Output 'TCP=LISTENING' }}
         print("System ended.")
 
     def status(self) -> None:
-        local = "running" if self.bridge and self.bridge.poll() is None else "stopped"
-        print(f"Local yaw bridge: {local}")
+        local = self.active_mode if self.bridge and self.bridge.poll() is None else "stopped"
+        print(f"Local mode: {local}")
         try:
             output = self.remote_powershell(
                 f"""
@@ -247,13 +282,14 @@ if ($listener) {{ Write-Output 'REMOTE_READER=RUNNING' }} else {{ Write-Output '
 """
             )
             print(output.strip())
+            self.reader_ready = "REMOTE_READER=RUNNING" in output
         except (OSError, paramiko.SSHException) as error:
             print(f"Remote IMU reader: unreachable ({error})")
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Interactive yaw motor system controller.")
-    parser.add_argument("--remote-host", default="10.196.173.57")
+    parser = argparse.ArgumentParser(description="Interactive Xsens reader and motor control modes.")
+    parser.add_argument("--remote-host", default="10.127.162.57")
     parser.add_argument("--remote-user", default="pmc64")
     parser.add_argument("--remote-root", default=r"C:\Users\PMC64\Desktop\xsens_mti630r")
     parser.add_argument(
@@ -262,16 +298,18 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--sensor-port", type=int, default=5006)
     parser.add_argument("--esp-port", default="COM7")
-    parser.add_argument("--deadband", type=float, default=0.05)
-    parser.add_argument("--max-speed", type=int, default=720)
-    parser.add_argument("--latency-sample-every", type=int, default=10)
-    parser.add_argument("--arm", action="store_true", help="allow the bridge to move the motor")
+    parser.add_argument("--max-angle-step", type=float, default=10.0)
+    parser.add_argument("--command-period", type=float, default=0.2,
+                        help="minimum interval between movement commands in seconds")
+    parser.add_argument("--follow-speed-dps", type=int, default=180,
+                        help="dual-firmware position speed limit for follow moves (1..180 dps)")
+    parser.add_argument("--arm", action="store_true", help="allow the controller to move the motor")
     args = parser.parse_args()
-    if not 0.01 <= args.deadband <= 10:
-        parser.error("--deadband must be from 0.01 to 10 degrees")
-    if not 1 <= args.max_speed <= 720:
-        parser.error("--max-speed must be from 1 to 720 dps")
-    if not 1 <= args.sensor_port <= 65535 or args.latency_sample_every < 1:
+    if not 0 < args.max_angle_step <= 10 or args.command_period <= 0:
+        parser.error("maximum angle step must be at most 10 degrees and command period positive")
+    if not 1 <= args.follow_speed_dps <= 180:
+        parser.error("follow speed must be between 1 and 180 dps")
+    if not 1 <= args.sensor_port <= 65535:
         parser.error("invalid port or latency sample interval")
     return args
 
@@ -282,21 +320,43 @@ def main() -> int:
         f"SSH password for {args.remote_user}@{args.remote_host}: "
     )
     system = YawMotorSystem(args, password)
-    print("Commands: start, status, end, quit")
+    print("Commands: start, yaw_follow, pitch_follow, all_follow, origin_follow <mm>, status, end, quit")
     try:
         while True:
-            command = input("system> ").strip().lower()
-            if command == "start":
-                system.start()
-            elif command == "status":
-                system.status()
-            elif command == "end":
-                system.end()
-            elif command in {"quit", "exit"}:
-                system.end()
-                return 0
-            elif command:
-                print("Commands: start, status, end, quit")
+            text = input("system> ").strip().lower().split()
+            if not text:
+                continue
+            command = text[0]
+            try:
+                if command == "start" and len(text) == 1:
+                    system.start()
+                elif command == "yaw_follow" and len(text) == 1:
+                    system.start_local_mode("yaw")
+                elif command == "pitch_follow" and len(text) == 1:
+                    system.start_local_mode("pitch")
+                elif command == "all_follow" and len(text) == 1:
+                    system.start_local_mode("all")
+                elif command == "origin_follow" and len(text) == 2:
+                    try:
+                        distance_mm = float(text[1])
+                    except ValueError:
+                        print("Usage: origin_follow <positive distance in mm>")
+                        continue
+                    if not math.isfinite(distance_mm) or distance_mm <= 0:
+                        print("Origin distance must be a positive number of millimeters.")
+                        continue
+                    system.start_local_mode("origin", distance_mm)
+                elif command == "status" and len(text) == 1:
+                    system.status()
+                elif command == "end" and len(text) == 1:
+                    system.end()
+                elif command in {"quit", "exit"} and len(text) == 1:
+                    system.end()
+                    return 0
+                else:
+                    print("Commands: start, yaw_follow, pitch_follow, all_follow, origin_follow <mm>, status, end, quit")
+            except (OSError, paramiko.SSHException) as error:
+                print(f"Could not start requested mode: {error}")
     except KeyboardInterrupt:
         print()
         system.end()

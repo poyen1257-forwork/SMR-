@@ -1,0 +1,10 @@
+; FARO Tracker Simulator model for the two-point Nest follow test.
+; Coordinates are metres in the Tracker frame.
+TRACKER "VantageSim" 128.128.128.100 0 0 0 0 0 0
+TARGET "SMR_P1" "Nest_P1" NO
+TARGET "SMR_P2" "Nest_P2" NO
+NEST "Nest_P1" 1 1 0 "SMR_P1"
+NEST "Nest_P2" 2 1 0 "SMR_P2"
+MATERIAL_TEMP 20 0
+NOISE 0 0 0 0
+COORDINATE_SYSTEM_TYPE 0

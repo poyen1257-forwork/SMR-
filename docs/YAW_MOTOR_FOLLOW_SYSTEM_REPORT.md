@@ -111,7 +111,7 @@ MF4015V2 / MF5015V2 整合式馬達驅動器
 
 | 功能 | CAN byte 0 | payload 說明 |
 | --- | --- | --- |
-| 讀取多圈位置 | `0x92` | 回覆 bytes 4-7：signed 32-bit、little-endian、`0.01 degree/LSB` |
+| 讀取多圈位置 | `0x92` | 回覆 `DATA[1..7]`：signed 56-bit、little-endian、`0.01 degree/LSB` |
 | 讀取狀態 1 | `0x9A` | 驅動器溫度、匯流排電壓與故障旗標 |
 | 速度控制 | `0xA2` | bytes 4-7：signed 32-bit、little-endian、`0.01 dps/LSB` |
 | 帶速度限制的位置控制 | `0xA4` | bytes 2-3：最高速度 dps；bytes 4-7：signed 多圈絕對目標、`0.01 degree/LSB` |

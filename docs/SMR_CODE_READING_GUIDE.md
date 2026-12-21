@@ -13,8 +13,8 @@
 | 1 | [faro_yaw_follow.py](../python/faro_yaw_follow.py) | `run()` 內的 `process_pair()` | 如何從 Tracker 方位角與 IMU yaw 算出馬達目標 |
 | 2 | 同上 | `desired_motor_angle_from_azimuth()`、`accumulate_heading_target()`、`bounded_position_correction()` | 方向、跨圈與修正上限 |
 | 3 | [streaming_motor.py](../python/streaming_motor.py) | `publish_target()`、`_run()`、`_accept_line()` | 計算端如何不等待 CAN 結果，持續更新目標 |
-| 4 | [faro_yaw_follow.ino](../esp32/faro_yaw_follow/faro_yaw_follow.ino) | `setup()`、`loop()`、`service_wifi()` | ESP32 如何接收一行指令與服務通訊 |
-| 5 | [async_motor_engine.h](../esp32/faro_yaw_follow/async_motor_engine.h) | `handle_command()`、`schedule_can()`、`service_can()` | 指令如何變成 CAN，以及結果如何回來 |
+| 4 | [wifi_faro_yaw_follow.ino](../esp32/wifi_faro_yaw_follow/wifi_faro_yaw_follow.ino) | `setup()`、`loop()`、`service_wifi()` | ESP32 如何接收一行指令與服務通訊 |
+| 5 | [async_motor_engine.h](../esp32/wifi_faro_yaw_follow/async_motor_engine.h) | `handle_command()`、`schedule_can()`、`service_can()` | 指令如何變成 CAN，以及結果如何回來 |
 | 6 | [tracker_simulator.py](../python/tracker_simulator.py) | `_source_loop()`、`_forward_loop()` | 上游資料的接收、轉換、顯示與轉送 |
 | 7 | [mti630r_reader.py](../python/xsens/mti630r_reader.py) | `main()`、`packet_values()`、`PacketCallback` | Xsens 官方 SDK 資料如何變成 Python dict |
 

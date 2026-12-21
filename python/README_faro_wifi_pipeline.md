@@ -4,7 +4,7 @@
 FARO Vantage / TrackerKeystoneSim
   -> official Tracker SDK C++ client (readMeasurePointData)
   -> TCP 127.0.0.1:5022
-  -> remote faro_simulator.py
+  -> remote faro_tcp_publisher.py
   -> TCP 127.0.0.1:5020
   -> SSH reverse forward over Wi-Fi -> local TCP 5020
   -> local tracker_simulator.py
@@ -22,7 +22,7 @@ Local faro_yaw_follow.py --local TCP 5011--> local tracker_simulator.py (display
 
 | Host | Port | Purpose |
 |---|---:|---|
-| Remote FARO PC | 5022 loopback | Official SDK publisher to `faro_simulator.py` |
+| Remote FARO PC | 5022 loopback | Official SDK publisher to `faro_tcp_publisher.py` |
 | Remote FARO PC | 5020 loopback | FARO publisher destination, forwarded over SSH to local 5020 |
 | Remote FARO PC | 5021 loopback | Xsens publisher destination, forwarded over SSH to local 5021 |
 | Remote FARO PC | 22 | SSH connection and sensor forwarding |
@@ -44,7 +44,7 @@ Set `ESP32_HOST`/`SMR_ESP32_HOST` for the ESP32 endpoint.
    creates local sensor listeners and remote loopback forwarding ports.
 2. On the local control PC, run `python python/faro_yaw_follow.py --arm` when
    motor following is required. The GUI keeps retrying the local controller.
-3. On the remote PC, run `python python/faro_simulator.py`, then start the
+3. On the remote PC, run `python python/faro_tcp_publisher.py`, then start the
    matching-architecture FARO SDK publisher built from
    `faro/FaroSdkTcpPublisher.cpp` with the installed Tracker SDK. Select simulator
    or hardware in the EXE's `faro_sdk.ini`; the downstream data contract is unchanged.
@@ -56,7 +56,7 @@ Set `ESP32_HOST`/`SMR_ESP32_HOST` for the ESP32 endpoint.
    ```
 
 The FARO SDK is not itself a network service: its official API is called inside
-the C++ SDK process. `faro_simulator.py` is the Python network adapter for that
+the C++ SDK process. `faro_tcp_publisher.py` is the Python network adapter for that
 process. `tracker_simulator.py` no longer creates samples from mouse movement;
 it visualizes official FARO-derived XYZ and received Xsens yaw.
 

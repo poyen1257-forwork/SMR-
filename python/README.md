@@ -4,7 +4,7 @@
 
 入口維持 `python python/faro_yaw_follow.py --arm`，資料入口仍為 FARO TCP 5010、
 IMU TCP 5012，馬達端仍為 ESP32 Wi-Fi TCP 5007。
-配套韌體為 `esp32/faro_yaw_follow/faro_yaw_follow.ino` 與同目錄的 `async_motor_engine.h`。
+配套韌體為 `esp32/wifi_faro_yaw_follow/wifi_faro_yaw_follow.ino` 與同目錄的 `async_motor_engine.h`。
 
 - 啟動停止、搜尋與初始編碼器基準流程保持原樣，這部分仍使用同步交易。
 - 開始跟隨後，`streaming_motor.py` 接管原 TCP 連線與剩餘接收資料，只有背景執行緒操作 socket。
@@ -312,7 +312,7 @@ listener. Source clocks do not need to match for pairing; local receipt
 freshness and arrival skew determine whether samples are paired.
 
 For this yaw-follow path, fill `WIFI_SSID` and `WIFI_PASSWORD` at the top of
-`esp32/faro_yaw_follow/faro_yaw_follow.ino`, then flash it to the XIAO ESP32-S3
+`esp32/wifi_faro_yaw_follow/wifi_faro_yaw_follow.ino`, then flash it to the XIAO ESP32-S3
 with **USB CDC On Boot enabled** and motor power off. Do not commit the file
 after inserting real credentials into a public repository. No Serial input is
 required. The USB Serial Monitor at 115200 baud prints the ESP32 IP address
@@ -340,7 +340,7 @@ acknowledges the frame. This bus-level ACK does not by itself prove that the
 motor completed a movement. Read commands also report the motor's matching
 CAN reply; the relative `n` command reports `LAT` after CAN ACK, while the
 Python controller reads position separately to check movement.
-For a direct Wi-Fi motor test without Xsens or FARO, use `wifi_test.py`. It
+For a direct Wi-Fi motor test without Xsens or FARO, use `tests/tools/wifi_test.py`. It
 connects to the ESP32 IP printed on COM7; update `SMR_ESP32_HOST` whenever the
 hotspot assigns a different IP. Start without arguments to keep one TCP
 connection open. Enter commands at `motor>` and press `Ctrl+C` to exit. Begin
@@ -357,7 +357,7 @@ python python\wifi_test.py
 relative angle, periodically reads position during a long move, verifies the
 change with `p`, and sends `s`. `m <dps> <seconds>` runs for the requested time,
 then sends `s`. The allowed angle, speed, and duration are defined near the
-top of `wifi_test.py`; check them before a test. A single command can still be
+top of `tests/tools/wifi_test.py`; check them before a test. A single command can still be
 supplied on the command line.
 The script does not retry an ambiguous movement command. If it
 reports `STOP NOT CONFIRMED`, disconnect motor power if it is still moving.

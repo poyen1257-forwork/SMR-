@@ -2,7 +2,7 @@
     "version": "2.0.0",
     "tasks": [
         {
-            "label": "Arduino: 編譯 XIAO ESP32-S3",
+            "label": "Arduino: 編譯 FARO 單馬達韌體",
             "type": "process",
             "command": "C:\\Users\\e11512\\AppData\\Local\\Programs\\Arduino IDE\\resources\\app\\lib\\backend\\resources\\arduino-cli.exe",
             "args": [
@@ -10,8 +10,8 @@
                 "--fqbn",
                 "esp32:esp32:XIAO_ESP32S3:JTAGAdapter=default,PSRAM=disabled,FlashMode=qio,FlashSize=8M,LoopCore=1,EventsCore=1,USBMode=hwcdc,CDCOnBoot=default,MSCOnBoot=default,DFUOnBoot=default,UploadMode=default,PartitionScheme=default_8MB,CPUFreq=240,UploadSpeed=115200,DebugLevel=none,EraseFlash=none",
                 "--build-path",
-                "C:\\Users\\e11512\\AppData\\Local\\Temp\\arduino-vscode\\can_basic",
-                "${workspaceFolder}\\esp32\\can_basic"
+                "C:\\Users\\e11512\\AppData\\Local\\Temp\\arduino-vscode\\wifi_faro_yaw_follow",
+                "${workspaceFolder}\\esp32\\wifi_faro_yaw_follow"
             ],
             "group": {
                 "kind": "build",
@@ -25,7 +25,7 @@
             }
         },
         {
-            "label": "Arduino: 上傳 XIAO ESP32-S3 到 COM7",
+            "label": "Arduino: 上傳 FARO 單馬達韌體到 COM7",
             "type": "process",
             "command": "C:\\Users\\e11512\\AppData\\Local\\Programs\\Arduino IDE\\resources\\app\\lib\\backend\\resources\\arduino-cli.exe",
             "args": [
@@ -35,10 +35,10 @@
                 "--port",
                 "COM7",
                 "--input-dir",
-                "C:\\Users\\e11512\\AppData\\Local\\Temp\\arduino-vscode\\can_basic",
-                "${workspaceFolder}\\esp32\\can_basic"
+                "C:\\Users\\e11512\\AppData\\Local\\Temp\\arduino-vscode\\wifi_faro_yaw_follow",
+                "${workspaceFolder}\\esp32\\wifi_faro_yaw_follow"
             ],
-            "dependsOn": "Arduino: 編譯 XIAO ESP32-S3",
+            "dependsOn": "Arduino: 編譯 FARO 單馬達韌體",
             "dependsOrder": "sequence",
             "problemMatcher": [],
             "presentation": {

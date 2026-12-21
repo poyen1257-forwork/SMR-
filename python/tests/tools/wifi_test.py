@@ -7,6 +7,10 @@ import os
 import sys
 import threading
 import time
+from pathlib import Path
+
+# 本工具放在 python/tests/tools/；直接執行時把 python/ 加入搜尋路徑以找到正式程式。
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from faro_yaw_follow import WifiMotorPort, read_motor_position, send_position_step
 
@@ -23,9 +27,9 @@ MAX_RUN_SPEED_DPS = 360
 KEEPALIVE_PERIOD_S = 2.0
 
 USAGE = (
-    "Usage: python python/wifi_test.py [r|p|s]\n"
-    "       python python/wifi_test.py n <degrees> <speed_dps>\n"
-    "       python python/wifi_test.py m <speed_dps> (runs until Ctrl+C)\n"
+    "Usage: python python/tests/tools/wifi_test.py [r|p|s]\n"
+    "       python python/tests/tools/wifi_test.py n <degrees> <speed_dps>\n"
+    "       python python/tests/tools/wifi_test.py m <speed_dps> (runs until Ctrl+C)\n"
     "No arguments: enter commands on one connection; use s to stop, Ctrl+C exits.\n"
     "Examples: n 2 30, n -2 30, m 30, s"
 )

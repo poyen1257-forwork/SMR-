@@ -8,6 +8,9 @@
     "arduino.analyzeOnOpen": false,
     "arduino.analyzeOnSettingChange": false,
     "arduino.clearOutputOnBuild": true,
+    "files.exclude": {
+        ".build": true
+    },
     "C_Cpp.default.compilerPath": "C:\\Users\\e11512\\AppData\\Local\\Arduino15\\packages\\esp32\\tools\\esp-x32\\2601\\bin\\xtensa-esp32s3-elf-g++.exe",
     "C_Cpp.default.intelliSenseMode": "gcc-x64",
     "C_Cpp.default.cStandard": "gnu17",

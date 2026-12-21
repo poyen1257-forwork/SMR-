@@ -133,7 +133,7 @@ of keeping the launched process alive. These remote facts were supplied by
 mainline, not observed by reviewer A.
 
 Local independent verification: Python312 `-B -m unittest
-python.tests.test_faro_simulator python.tests.test_tracker_simulator
+python.tests.test_faro_tcp_publisher python.tests.test_tracker_simulator
 python.tests.test_ssh_reverse_tunnel -v`: all 18 tests passed. These tests use
 mocks/local socket pairs, not SSH or hardware. No local C++ compiler was found
 on PATH or in the inspected Visual Studio install roots; C++ compile/run remains

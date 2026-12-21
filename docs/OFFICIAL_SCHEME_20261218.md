@@ -6,7 +6,7 @@
 
 | 部分 | 檔案 | 設定 |
 |---|---|---|
-| ESP32 韌體 | `esp32/faro_yaw_follow/faro_yaw_follow.ino`、`async_motor_engine.h` | fw_opt2b：以 fix2 為基礎（回覆等待 20 ms），ESP 每 10 ms 內插 A4，中間步成功時不印 USB |
+| ESP32 韌體 | `esp32/wifi_faro_yaw_follow/wifi_faro_yaw_follow.ino`、`async_motor_engine.h` | fw_opt2b：以 fix2 為基礎（回覆等待 20 ms），ESP 每 10 ms 內插 A4，中間步成功時不印 USB |
 | Python 跟隨 | `python/faro_yaw_follow.py` | 前饋 `FEEDFORWARD_LEAD_S = 0.07`；`SPEED_MATCH_ENABLED = False`（方案 1 不採用）；速度 180 dps |
 
 - 韌體原始碼 SHA256：`.ino` `185ae5e7…`，`.h` `39c9e2a7…`。編譯後 app `4d445c26…`，就是目前板子上的版本。
@@ -37,7 +37,7 @@
 【遠端量測 PC】
   FARO Tracker（實機）
     └─ FARO Tracker SDK（C++，faro/FaroSdkTcpPublisher.cpp，設定檔 faro_sdk.ini）
-         └─ TCP 127.0.0.1:5022 ─> faro_simulator.py（Python 網路轉接，轉成專案 NDJSON）
+         └─ TCP 127.0.0.1:5022 ─> faro_tcp_publisher.py（Python 網路轉接，轉成專案 NDJSON）
               └─ TCP 127.0.0.1:5020 ─┐
   Xsens MTi-630R（固定在馬達底座）       │
     └─ python/xsens/mti630r_reader.py   │
@@ -62,7 +62,7 @@
 
 | 層 | 負責 | 不負責 |
 |---|---|---|
-| FARO SDK publisher + `faro_simulator.py` | 呼叫官方 API 取量測；轉成 `distance_mm / azimuth_deg / zenith_deg / timestamp_ns / valid / measurement_id` | 控制 |
+| FARO SDK publisher + `faro_tcp_publisher.py` | 呼叫官方 API 取量測；轉成 `distance_mm / azimuth_deg / zenith_deg / timestamp_ns / valid / measurement_id` | 控制 |
 | `mti630r_reader.py` | Xsens 姿態輸出，`--rate 100` | 位置積分 |
 | `tracker_simulator.py` | 接收、顯示、轉送到 5010／5012；SSH 通道 | 控制、產生資料 |
 | `faro_yaw_follow.py` | 啟動基準／搜尋；目標 = 方位角變化 − 底座 yaw 變化；前饋；監看（死區、反方向、卡住、45°） | CAN 細節 |
@@ -108,7 +108,7 @@
 
 1. 本機：`python -m python.tracker_simulator`（從 repo 根目錄執行，會詢問遠端 SSH 密碼）。
 2. 本機：`python python/faro_yaw_follow.py --arm`。第一次建議先不加 `--arm`，用 dry-run 確認方向。
-3. 遠端：`python python/faro_simulator.py`，再啟動 FARO SDK publisher（`faro_sdk.ini` 設 `source_mode=hardware`，填入 Tracker 位址）。
+3. 遠端：`python python/faro_tcp_publisher.py`，再啟動 FARO SDK publisher（`faro_sdk.ini` 設 `source_mode=hardware`，填入 Tracker 位址）。
 4. 遠端：`python python/xsens/mti630r_reader.py --rate 100 --tcp-client-host 127.0.0.1 --tcp-client-port 5021 --print-rate 1`。
 
 實機規則照舊：燒錄前關主電源、每輪先開 USB 監看、運動指令不重送、異常立即停止並確認實際已停、每輪附 log 路徑。

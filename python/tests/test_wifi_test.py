@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-import wifi_test
+from tools import wifi_test
 
 
 class WifiTestTests(unittest.TestCase):

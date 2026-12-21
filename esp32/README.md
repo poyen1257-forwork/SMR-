@@ -6,7 +6,9 @@
 
 | 檔案 | 用途 |
 | --- | --- |
+| `wifi_faro_yaw_follow/` | **正式韌體**（2026-12-18 起，方案 2b）：Wi-Fi 接收 `t` 目標，ESP 每 10 ms 內插 A4，經 CAN 控制 MF5015-V2；見 `docs/OFFICIAL_SCHEME_20261218.md` |
 | `mf5015v2_sample/` | XIAO ESP32-S3 + WCMCU230 與 MF4015-V2 / MF5015-V2 CAN 通訊測試 |
+| `dual_mf5015v2_sample/` | 雙馬達 CAN 通訊 sample |
 | `wcmcu_test/` | ESP32 TWAI/CAN 自我回送測試，不需連馬達 |
 | `can_basic/` | 參考 ESP32 CAN demo 改寫的最小 TWAI 通訊範例，只讀取馬達狀態 |
 

@@ -4,7 +4,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-import motor_serial_regression_v3 as module
+from tools import motor_serial_regression_v3 as module
 
 
 class FakePort:
